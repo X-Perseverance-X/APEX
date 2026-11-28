@@ -1,11 +1,14 @@
 diff --git a/apex_server.py b/apex_server.py
-index c1b65bd..f39dfdc 100644
+index c1b65bd..0325cb2 100644
 --- a/apex_server.py
 +++ b/apex_server.py
-@@ -483,7 +483,26 @@ NAV_ROUTE_GAIT_LEN_MM = 32
+@@ -482,8 +482,28 @@ NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
+ NAV_ROUTE_GAIT_LEN_MM = 32
  NAV_ROUTE_GAIT_LIFT_MM = 12
  NAV_ROUTE_GAIT_CYCLE_MS = 1800  # duration, so larger is slower
- NAV_PLATFORM_TEST_MIN_BATTERY_V = 10.2
+-NAV_PLATFORM_TEST_MIN_BATTERY_V = 10.2
++# Single 2S pack on GPIO1 (batR); GPIO2 (batL) is optional/unconnected.
++NAV_PLATFORM_TEST_MIN_BATTERY_V = float(os.environ.get("APEX_NAV_MIN_BATTERY_V", "6.8"))
 +# Supervised frontier exploration: chains short known-free routes. Every leg
 +# uses the guarded route executor above; exploration only picks the goals.
 +NAV_EXPLORE_MAX_LEGS = int(os.environ.get("APEX_NAV_EXPLORE_MAX_LEGS", "25"))
@@ -29,7 +32,7 @@ index c1b65bd..f39dfdc 100644
  _navigation_platform_status = {
      "state": "IDLE", "active": False, "message": "Rota yürütücüsü hazır",
      "max_duration_s": NAV_ROUTE_MAX_DURATION_S,
-@@ -1353,6 +1372,8 @@ async def lidar_motor(state: str | None = None):
+@@ -1353,6 +1373,8 @@ async def lidar_motor(state: str | None = None):
          })
      if state not in {"0", "1"}:
          return JSONResponse({"error": "state 0 veya 1 olmalı"}, status_code=400)
@@ -38,7 +41,7 @@ index c1b65bd..f39dfdc 100644
      return JSONResponse(await _set_lidar_motor(state == "1"))
  
  # ─── AI TAKİP (kişi takibi) — detection_hud.py bu bayrağı /telemetry üzerinden
-@@ -1364,6 +1385,8 @@ async def ai_tracking(state: str = "1"):
+@@ -1364,6 +1386,8 @@ async def ai_tracking(state: str = "1"):
      global _ai_tracking_enabled
      requested = (state == "1")
      if requested:
@@ -47,7 +50,7 @@ index c1b65bd..f39dfdc 100644
          tracking = await _vision_tracking_status()
          if tracking.get("state") != "locked" or not tracking.get("visible"):
              _ai_tracking_enabled = False
-@@ -1477,8 +1500,8 @@ async def ws_vision_control(ws: WebSocket):
+@@ -1477,8 +1501,8 @@ async def ws_vision_control(ws: WebSocket):
  async def lidar_nav(state: str = "1"):
      global _lidar_nav_enabled, _ai_tracking_enabled
      if state == "1":
@@ -58,7 +61,7 @@ index c1b65bd..f39dfdc 100644
          try:
              telemetry = await _motion_start_telemetry()
          except RuntimeError as exc:
-@@ -1766,6 +1789,8 @@ async def navigation_maps():
+@@ -1766,6 +1790,8 @@ async def navigation_maps():
  async def navigation_mapping_start(request: Request):
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -67,7 +70,7 @@ index c1b65bd..f39dfdc 100644
      if _navigation_platform_status.get("active"):
          return JSONResponse({"ok": False, "error": "Rota yürütülürken haritalama sıfırlanamaz"}, status_code=409)
      try:
-@@ -1788,6 +1813,9 @@ async def navigation_mapping_start(request: Request):
+@@ -1788,6 +1814,9 @@ async def navigation_mapping_start(request: Request):
  async def navigation_mapping_finish():
      if _mapping_engine is None or _map_archive is None:
          return _navigation_unavailable()
@@ -77,7 +80,7 @@ index c1b65bd..f39dfdc 100644
      try:
          async with _mapping_archive_lock:
              # Loop detection, graph relaxation and grid rebuilding are bounded,
-@@ -1810,8 +1838,8 @@ async def navigation_mapping_finish():
+@@ -1810,8 +1839,8 @@ async def navigation_mapping_finish():
  async def navigation_mapping_load(request: Request):
      if _mapping_engine is None or _map_archive is None:
          return _navigation_unavailable()
@@ -88,7 +91,23 @@ index c1b65bd..f39dfdc 100644
      try:
          payload = await request.json()
          map_id = str(payload["map_id"])
-@@ -2031,7 +2059,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
+@@ -1838,8 +1867,13 @@ def _navigation_telemetry_error(data: dict, require_stand: bool = True) -> str |
+         return "IMU çevrimdışı"
+     if abs(float(data.get("mpuP", 0.0))) > 45.0 or abs(float(data.get("mpuR", 0.0))) > 45.0:
+         return "IMU güvenli eğim sınırı aşıldı"
+-    if min(float(data.get("batR", 0.0)), float(data.get("batL", 0.0))) < NAV_PLATFORM_TEST_MIN_BATTERY_V:
+-        return "Batarya güvenli test sınırının altında"
++    # An unconnected optional input reads ~0 V; only measured packs count.
++    packs = [float(data.get(k) or 0.0) for k in ("batR", "batL")]
++    packs = [v for v in packs if v > 1.0]
++    if not packs:
++        return "Batarya gerilimi okunamıyor"
++    if min(packs) < NAV_PLATFORM_TEST_MIN_BATTERY_V:
++        return f"Batarya {min(packs):.2f} V; güvenli sınır {NAV_PLATFORM_TEST_MIN_BATTERY_V:.1f} V (2S)"
+     return None
+ 
+ 
+@@ -2031,7 +2065,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
      return target, target_index, math.hypot(float(target[0]) - px, float(target[1]) - py)
  
  
@@ -99,7 +118,7 @@ index c1b65bd..f39dfdc 100644
      """Follow a planned route using live LiDAR-SLAM pose feedback.
  
      Time is only a watchdog. Direction and arrival are recomputed from the
-@@ -2121,6 +2151,8 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2121,6 +2157,8 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
                  live_goal = live.get("goal") or {}
                  if math.hypot(float(live_goal.get("x_m", math.inf)) - goal[0], float(live_goal.get("y_m", math.inf)) - goal[1]) > 0.02:
                      raise RuntimeError("Hedef yürütme sırasında değişti")
@@ -108,7 +127,7 @@ index c1b65bd..f39dfdc 100644
                  active_route = approved_route
                  if live.get("approval_mode") == "auto":
                      if not live.get("route_ok") or not live.get("approved"):
-@@ -2182,8 +2214,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2182,8 +2220,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
          _navigation_platform_task = None
  
  
@@ -124,7 +143,7 @@ index c1b65bd..f39dfdc 100644
      global _navigation_platform_task
      snapshot = _mapping_engine.snapshot(include_grid=False)
      route = snapshot.get("route") or []
-@@ -2193,7 +2230,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2193,7 +2236,7 @@ async def _begin_navigation_execution() -> dict:
          raise ValueError("Rota zaten yürütülüyor")
  
      try:
@@ -133,7 +152,7 @@ index c1b65bd..f39dfdc 100644
      except RuntimeError as exc:
          raise ValueError(str(exc)) from exc
      safety_error = _navigation_telemetry_error(telemetry)
-@@ -2242,7 +2279,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2242,7 +2285,7 @@ async def _begin_navigation_execution() -> dict:
      if current.get("goal") != snapshot.get("goal"):
          raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
      if current.get("route") != route:
@@ -142,7 +161,7 @@ index c1b65bd..f39dfdc 100644
              raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
          route = current.get("route") or []
      if not current.get("route_ok") or len(route) < 2:
-@@ -2257,15 +2294,169 @@ async def _begin_navigation_execution() -> dict:
+@@ -2257,15 +2300,169 @@ async def _begin_navigation_execution() -> dict:
          message="LiDAR güvenlikli rota yürütme başlatılıyor",
          max_duration_s=NAV_ROUTE_MAX_DURATION_S,
      )
@@ -313,7 +332,7 @@ index c1b65bd..f39dfdc 100644
          if _navigation_platform_status.get("active"):
              await _cancel_navigation_platform_test("Yeni hedef seçildi")
          payload = await request.json()
-@@ -2290,6 +2481,7 @@ async def navigation_mode(request: Request):
+@@ -2290,6 +2487,7 @@ async def navigation_mode(request: Request):
      if _mapping_engine is None:
          return _navigation_unavailable()
      try:
@@ -321,7 +340,7 @@ index c1b65bd..f39dfdc 100644
          payload = await request.json()
          result = _mapping_engine.set_approval_mode(str(payload["mode"]))
          if result.get("approved") and result.get("approval_mode") == "auto":
-@@ -2304,6 +2496,8 @@ async def navigation_mode(request: Request):
+@@ -2304,6 +2502,8 @@ async def navigation_mode(request: Request):
  async def navigation_approve():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -330,7 +349,7 @@ index c1b65bd..f39dfdc 100644
      try:
          return JSONResponse({"ok": True, **await _begin_navigation_execution()})
      except ValueError as exc:
-@@ -2316,6 +2510,7 @@ async def navigation_approve():
+@@ -2316,6 +2516,7 @@ async def navigation_approve():
  async def navigation_clear():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -338,7 +357,7 @@ index c1b65bd..f39dfdc 100644
      await _cancel_navigation_platform_test("Hedef/rota temizlendi")
      return JSONResponse({"ok": True, **_mapping_engine.clear_goal(), "platform_test": dict(_navigation_platform_status)})
  
-@@ -3080,9 +3275,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
+@@ -3080,9 +3281,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
      except Exception as e:
          return JSONResponse({"error": str(e)}, status_code=500)
  

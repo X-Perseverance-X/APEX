@@ -482,7 +482,8 @@ NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
 NAV_ROUTE_GAIT_LEN_MM = 32
 NAV_ROUTE_GAIT_LIFT_MM = 12
 NAV_ROUTE_GAIT_CYCLE_MS = 1800  # duration, so larger is slower
-NAV_PLATFORM_TEST_MIN_BATTERY_V = 10.2
+# Single 2S pack on GPIO1 (batR); GPIO2 (batL) is optional/unconnected.
+NAV_PLATFORM_TEST_MIN_BATTERY_V = float(os.environ.get("APEX_NAV_MIN_BATTERY_V", "6.8"))
 # Supervised frontier exploration: chains short known-free routes. Every leg
 # uses the guarded route executor above; exploration only picks the goals.
 NAV_EXPLORE_MAX_LEGS = int(os.environ.get("APEX_NAV_EXPLORE_MAX_LEGS", "25"))
@@ -1866,8 +1867,13 @@ def _navigation_telemetry_error(data: dict, require_stand: bool = True) -> str |
         return "IMU çevrimdışı"
     if abs(float(data.get("mpuP", 0.0))) > 45.0 or abs(float(data.get("mpuR", 0.0))) > 45.0:
         return "IMU güvenli eğim sınırı aşıldı"
-    if min(float(data.get("batR", 0.0)), float(data.get("batL", 0.0))) < NAV_PLATFORM_TEST_MIN_BATTERY_V:
-        return "Batarya güvenli test sınırının altında"
+    # An unconnected optional input reads ~0 V; only measured packs count.
+    packs = [float(data.get(k) or 0.0) for k in ("batR", "batL")]
+    packs = [v for v in packs if v > 1.0]
+    if not packs:
+        return "Batarya gerilimi okunamıyor"
+    if min(packs) < NAV_PLATFORM_TEST_MIN_BATTERY_V:
+        return f"Batarya {min(packs):.2f} V; güvenli sınır {NAV_PLATFORM_TEST_MIN_BATTERY_V:.1f} V (2S)"
     return None
 
 

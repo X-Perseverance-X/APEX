@@ -304,7 +304,7 @@ import apex_server as server
 GOOD_TELEMETRY = {
     "outputsArmed": True, "pcaRightOnline": True, "pcaLeftOnline": True, "configValid": True,
     "homeSet": True, "failsafe": False, "spineState": "STAND", "mpuOnline": True,
-    "mpuP": 0.0, "mpuR": 0.0, "batR": 12.0, "batL": 12.0,
+    "mpuP": 0.0, "mpuR": 0.0, "batR": 7.6, "batL": 0.0,
 }
 
 
@@ -449,6 +449,13 @@ class ExplorationApiTests(unittest.IsolatedAsyncioTestCase):
                 await server._begin_navigation_execution(exploration=True)
         self.assertIn("failsafe", str(raised.exception))
         recovery.assert_not_awaited()
+
+    def test_battery_gate_is_2s_and_ignores_unconnected_input(self):
+        ok = dict(GOOD_TELEMETRY)
+        self.assertIsNone(server._navigation_telemetry_error(ok))
+        self.assertIn("6.8", server._navigation_telemetry_error({**ok, "batR": 6.7}))
+        self.assertIsNotNone(server._navigation_telemetry_error({**ok, "batR": 0.0}))
+        self.assertEqual(server.NAV_PLATFORM_TEST_MIN_BATTERY_V, 6.8)
 
     def test_exploration_leg_fits_executor_limits(self):
         budget = server.NAV_ROUTE_MAX_DURATION_S * server.NAV_ROUTE_FULL_SPEED_MPS * server.NAV_ROUTE_JOY_MAG
