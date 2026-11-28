@@ -450,6 +450,49 @@ class ExplorationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("failsafe", str(raised.exception))
         recovery.assert_not_awaited()
 
+    async def test_route_heartbeat_keeps_feeding_deadman_while_snapshot_is_slow(self):
+        """Regression 2026-11-28: a busy engine lock delayed the first JOY > 750 ms,
+        the ESP latched its motion failsafe and refused JOY (JOY_STATE_OR_RANGE)."""
+        sent = []
+        calls = {"n": 0}
+
+        async def fake_direct(client, path, query, *, timeout=None):
+            sent.append((time.monotonic(), path, dict(query)))
+            return httpx.Response(200, text='{"ok":true}', request=httpx.Request("GET", "http://spine"))
+
+        def slow_snapshot(include_grid=False):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                time.sleep(1.0)  # engine lock held by mapping/ws work
+            server._lidar_last_scan_ts = time.monotonic()
+            x = min(0.3, 0.03 * calls["n"])
+            return {
+                "pose": {"x_m": x, "y_m": 0.0, "yaw_rad": 0.0, "trusted": True},
+                "local_slam": {"state": "TRACKING"}, "sensors": {"lidar": {"fresh": True}},
+                "goal": {"x_m": 0.3, "y_m": 0.0}, "approval_mode": "manual", "route_ok": True,
+                "route": [[0.0, 0.0], [0.3, 0.0]],
+            }
+
+        with patch.object(server, "_navigation_direct_request", fake_direct), \
+                patch.object(self.engine, "snapshot", slow_snapshot), \
+                patch.object(server, "_get_lidar_distance_at_angle", lambda *a: 2.0), \
+                patch.object(server, "_lidar_points", [(float(a), 1500.0) for a in range(360)]), \
+                patch.object(server, "_lidar_online", True):
+            await server._run_navigation_platform_test(
+                [[0.0, 0.0], [0.3, 0.0]], {"z": -60.0, "len": 40.0, "lift": 20.0, "spd": 1000.0})
+        self.assertEqual(server._navigation_platform_status["state"], "COMPLETED",
+                         server._navigation_platform_status.get("message"))
+        mode_at = next(t for t, path, q in sent if path == "/mode")
+        joys = [(t, q) for t, path, q in sent if path == "/joy" and t > mode_at]
+        self.assertLess(joys[0][0] - mode_at, 0.15)
+        gaps = [b[0] - a[0] for a, b in zip(joys, joys[1:])]
+        self.assertLess(max(gaps), 0.30, f"en uzun JOY boşluğu {max(gaps):.2f} s")
+        stalled = [q for t, q in joys if any(float(q[k]) for k in "xyr")]
+        self.assertTrue(stalled, "rota hiç hareket komutu üretmedi")
+        # While the snapshot stalled for 1 s the stale command was replaced by zero.
+        zeros_mid = [q for t, q in joys if all(float(q[k]) == 0.0 for k in "xyr")]
+        self.assertGreaterEqual(len(zeros_mid), 5)
+
     def test_battery_gate_is_2s_and_ignores_unconnected_input(self):
         ok = dict(GOOD_TELEMETRY)
         self.assertIsNone(server._navigation_telemetry_error(ok))

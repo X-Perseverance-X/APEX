@@ -62,7 +62,7 @@ explore)
   note "firmware: $(curl -fsS -m 3 http://127.0.0.1:8091/telemetry 2>/dev/null | grep -o '"firmware[^,]*' | head -1)"
   [ "$(nav_active)" = yes ] && die "Rota/keşif aktif; önce durdur. Hiçbir şey değişmedi."
   PATCH="$STAGE/patches/explore-frontier-2026-11-28.patch"
-  FILES="apex_server.py mapping_v2/engine.py mapping_v2/planner.py navigation_console.html"
+  FILES="apex_server.py mapping_v2/engine.py mapping_v2/planner.py mapping_v2/occupancy.py navigation_console.html"
   NEW="mapping_v2/exploration.py tools/explore_replay.py"
   for f in $FILES $NEW; do note "önce $f sha=$(sha256sum "$INSTALL/$f" 2>/dev/null | cut -c1-12)"; done
   if (cd "$INSTALL" && patch -p1 -R --dry-run -s -f < "$PATCH" >/dev/null 2>&1); then

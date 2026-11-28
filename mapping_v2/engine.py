@@ -722,8 +722,10 @@ class MappingEngine:
                 },
                 **self._plan_status_locked(),
             }
-            if include_grid:
-                result["grid"]["encoding"] = "rle-v1"
-                result["grid"]["cells_rle"] = rle_encode(states)
-                result["grid"]["confirmed_rle"] = rle_encode(confirmed.astype(np.int8))
-            return result
+        if include_grid:
+            # states/confirmed are fresh arrays: encode outside the engine lock
+            # so route heartbeats and LiDAR ingestion are never held up by it.
+            result["grid"]["encoding"] = "rle-v1"
+            result["grid"]["cells_rle"] = rle_encode(states)
+            result["grid"]["confirmed_rle"] = rle_encode(confirmed.astype(np.int8))
+        return result

@@ -236,17 +236,10 @@ class OccupancyGrid:
 
 def rle_encode(values: np.ndarray) -> list[list[int]]:
     """Compact a flat int grid for low-overhead browser transport."""
-    flat = values.reshape(-1)
+    flat = np.asarray(values).reshape(-1)
     if flat.size == 0:
         return []
-    encoded: list[list[int]] = []
-    last, count = int(flat[0]), 1
-    for raw in flat[1:]:
-        value = int(raw)
-        if value == last:
-            count += 1
-        else:
-            encoded.append([last, count])
-            last, count = value, 1
-    encoded.append([last, count])
-    return encoded
+    starts = np.flatnonzero(np.diff(flat)) + 1
+    bounds = np.concatenate(([0], starts, [flat.size]))
+    runs = np.diff(bounds)
+    return [[int(v), int(n)] for v, n in zip(flat[bounds[:-1]].tolist(), runs.tolist())]

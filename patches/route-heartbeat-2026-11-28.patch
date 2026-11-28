@@ -1,0 +1,381 @@
+diff --git a/apex_server.py b/apex_server.py
+index 0325cb2..edebd70 100644
+--- a/apex_server.py
++++ b/apex_server.py
+@@ -469,6 +469,10 @@ _mapping_thread_started = False
+ # odometrisi henüz güvenilir olmadığı için süre, açıkça ayarlanabilir ölçülmüş
+ # hız tahmininden hesaplanır; katı uzunluk/süre ve engel sınırları korunur.
+ NAV_ROUTE_COMMAND_HZ = 10.0
++# The heartbeat runs independently of map/pose processing; a command older
++# than this is replaced by zero so a slow planner pauses instead of tripping
++# the firmware's 750 ms motion deadman.
++NAV_ROUTE_COMMAND_STALE_S = 0.35
+ NAV_PLATFORM_TEST_REQUEST_BUDGET_S = 0.30
+ NAV_ROUTE_JOY_MAG = 0.16
+ NAV_ROUTE_FULL_SPEED_MPS = float(os.environ.get("APEX_NAV_FULL_SPEED_MPS", "0.18"))
+@@ -1971,6 +1975,11 @@ async def _navigation_send_heartbeat(
+     raise RuntimeError("Hareket kalp atışı gönderilemedi")
+ 
+ 
++async def _navigation_snapshot() -> dict:
++    """Engine snapshot off the event loop (the engine lock may be busy)."""
++    return await asyncio.to_thread(_mapping_engine.snapshot, False)
++
++
+ def _navigation_require_ok(response: httpx.Response, message: str) -> None:
+     if response.status_code < 400:
+         return
+@@ -2113,92 +2122,13 @@ async def _run_navigation_platform_test(
+                 timeout=NAV_PLATFORM_TEST_REQUEST_BUDGET_S,
+             )
+             _navigation_require_ok(mode, "Omurilik WALK moduna geçmedi")
+-
+-            started = time.monotonic()
+-            _navigation_platform_status.update(
+-                state="RUNNING", active=True,
+-                message=f"Rota yürütülüyor · 0/{len(route)-1} parça",
+-                route_length_m=round(route_length, 3), progress=0.0,
+-                waypoint=0, waypoint_count=len(route) - 1,
+-                estimated_duration_s=round(estimated_duration, 1),
+-                heartbeat_hz=NAV_ROUTE_COMMAND_HZ,
+-            )
+-            goal = [float(route[-1][0]), float(route[-1][1])]
+-            initial_goal_distance = max(0.01, math.hypot(goal[0] - float(route[0][0]), goal[1] - float(route[0][1])))
+-            deadline = started + NAV_ROUTE_MAX_DURATION_S
+-            approved_route = [list(point) for point in route]
+-            next_command = started
+-            pose_lost_since: float | None = None
+-            tracking_streak = 3
+-            best_goal_distance = initial_goal_distance
+-            last_progress_at = started
+-            while True:
+-                if time.monotonic() >= deadline:
+-                    raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
+-                live = _mapping_engine.snapshot(include_grid=False)
+-                pose = live.get("pose") or {}
+-                local_slam = live.get("local_slam") or {}
+-                lidar_state = (live.get("sensors") or {}).get("lidar") or {}
+-                tracking = bool(pose.get("trusted")) and local_slam.get("state") == "TRACKING" and lidar_state.get("fresh")
+-                if tracking:
+-                    tracking_streak += 1
+-                    if pose_lost_since is not None and tracking_streak >= 3:
+-                        pose_lost_since = None
+-                else:
+-                    tracking_streak = 0
+-                    if pose_lost_since is None:
+-                        pose_lost_since = time.monotonic()
+-                    if time.monotonic() - pose_lost_since >= 0.30:
+-                        raise RuntimeError("LiDAR-SLAM pozu güvenilir değil; rota güvenli durduruldu")
+-                if not tracking or tracking_streak < 3:
+-                    await _navigation_send_heartbeat(motion_client, 0.0, 0.0)
+-                    await asyncio.sleep(1.0 / NAV_ROUTE_COMMAND_HZ)
+-                    continue
+-                live_goal = live.get("goal") or {}
+-                if math.hypot(float(live_goal.get("x_m", math.inf)) - goal[0], float(live_goal.get("y_m", math.inf)) - goal[1]) > 0.02:
+-                    raise RuntimeError("Hedef yürütme sırasında değişti")
+-                if require_live_route and not live.get("route_ok"):
+-                    raise RuntimeError("Canlı harita hedefe bilinen serbest alandan güvenli rota üretmiyor")
+-                active_route = approved_route
+-                if live.get("approval_mode") == "auto":
+-                    if not live.get("route_ok") or not live.get("approved"):
+-                        raise RuntimeError("Canlı harita güvenli rota üretmiyor")
+-                    active_route = live.get("route") or []
+-                px, py = float(pose.get("x_m")), float(pose.get("y_m"))
+-                goal_distance = math.hypot(goal[0] - px, goal[1] - py)
+-                if goal_distance <= NAV_ROUTE_GOAL_TOLERANCE_M:
+-                    break
+-                if goal_distance < best_goal_distance - 0.03:
+-                    best_goal_distance = goal_distance
+-                    last_progress_at = time.monotonic()
+-                elif time.monotonic() - last_progress_at >= NAV_ROUTE_PROGRESS_TIMEOUT_S:
+-                    raise RuntimeError("LiDAR-SLAM hedefe ilerleme doğrulamadı; rota güvenli durduruldu")
+-                target, target_index, target_distance = _navigation_next_waypoint(active_route, pose)
+-                speed_scale = max(0.50, min(1.0, target_distance / 0.40))
+-                joy_x, joy_y, joy_r = _navigation_arc_command(
+-                    [px, py], target, float(pose.get("yaw_rad") or 0.0), NAV_ROUTE_JOY_MAG * speed_scale,
+-                )
+-                with _lidar_lock:
+-                    points = list(_lidar_points)
+-                    scan_fresh = _lidar_online and time.monotonic() - _lidar_last_scan_ts < 0.8
+-                if not scan_fresh or len(points) < NAV_ROUTE_MIN_SCAN_POINTS:
+-                    raise RuntimeError("LiDAR taraması yetersiz/güncel değil; rota güvenli durduruldu")
+-                direction_deg = math.degrees(math.atan2(-joy_x, joy_y)) % 360.0
+-                obstacle_m = _get_lidar_distance_at_angle(points, direction_deg, 25.0)
+-                if obstacle_m is not None and obstacle_m < NAV_ROUTE_OBSTACLE_STOP_M:
+-                    raise RuntimeError(f"Rota koridorunda {obstacle_m:.2f} m engel algılandı")
+-                command = await _navigation_send_heartbeat(motion_client, joy_x, joy_y, joy_r)
+-                _navigation_require_ok(command, "Omurilik hareket komutunu reddetti")
+-                progress = max(0.0, min(1.0, 1.0 - goal_distance / initial_goal_distance))
+-                _navigation_platform_status.update(
+-                    message=f"LiDAR-SLAM rota takibi · {target_index}/{len(active_route)-1} · %{progress*100:.0f}",
+-                    joy_x=round(joy_x, 3), joy_y=round(joy_y, 3), joy_r=round(joy_r, 3),
+-                    waypoint=target_index, waypoint_count=len(active_route) - 1, progress=round(progress, 3),
+-                    elapsed_s=round(time.monotonic() - started, 1), pose_yaw_deg=round(math.degrees(float(pose.get("yaw_rad") or 0.0)), 1),
+-                    obstacle_m=None if obstacle_m is None else round(obstacle_m, 3),
+-                )
+-                next_command += 1.0 / NAV_ROUTE_COMMAND_HZ
+-                await asyncio.sleep(max(0.0, next_command - time.monotonic()))
++            # Feed the deadman from the very first 100 ms after WALK.
++            heartbeat = _NavigationHeartbeat(motion_client)
++            heartbeat.start()
++            try:
++                await _navigation_follow_route(route, heartbeat, require_live_route)
++            finally:
++                await heartbeat.stop()
+         _navigation_platform_status.update(
+             state="COMPLETED", active=True, progress=1.0,
+             message="Rota hedefi LiDAR-SLAM pozu ile doğrulandı; robot durduruldu",
+@@ -2220,6 +2150,152 @@ async def _run_navigation_platform_test(
+         _navigation_platform_task = None
+ 
+ 
++async def _navigation_follow_route(
++    route: list[list[float]], heartbeat: "_NavigationHeartbeat", require_live_route: bool,
++) -> None:
++    """Pose-feedback route following; motion goes only through ``heartbeat``."""
++    route_length = _navigation_route_length(route)
++    estimated_duration = route_length / max(0.01, NAV_ROUTE_FULL_SPEED_MPS * NAV_ROUTE_JOY_MAG)
++    started = time.monotonic()
++    _navigation_platform_status.update(
++        state="RUNNING", active=True,
++        message=f"Rota yürütülüyor · 0/{len(route)-1} parça",
++        route_length_m=round(route_length, 3), progress=0.0,
++        waypoint=0, waypoint_count=len(route) - 1,
++        estimated_duration_s=round(estimated_duration, 1),
++        heartbeat_hz=NAV_ROUTE_COMMAND_HZ,
++    )
++    goal = [float(route[-1][0]), float(route[-1][1])]
++    initial_goal_distance = max(0.01, math.hypot(goal[0] - float(route[0][0]), goal[1] - float(route[0][1])))
++    deadline = started + NAV_ROUTE_MAX_DURATION_S
++    approved_route = [list(point) for point in route]
++    next_command = started
++    pose_lost_since: float | None = None
++    tracking_streak = 3
++    best_goal_distance = initial_goal_distance
++    last_progress_at = started
++    while True:
++        if time.monotonic() >= deadline:
++            raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
++        if heartbeat.error:
++            raise RuntimeError(heartbeat.error)
++        live = await _navigation_snapshot()
++        pose = live.get("pose") or {}
++        local_slam = live.get("local_slam") or {}
++        lidar_state = (live.get("sensors") or {}).get("lidar") or {}
++        tracking = bool(pose.get("trusted")) and local_slam.get("state") == "TRACKING" and lidar_state.get("fresh")
++        if tracking:
++            tracking_streak += 1
++            if pose_lost_since is not None and tracking_streak >= 3:
++                pose_lost_since = None
++        else:
++            tracking_streak = 0
++            if pose_lost_since is None:
++                pose_lost_since = time.monotonic()
++            if time.monotonic() - pose_lost_since >= 0.30:
++                raise RuntimeError("LiDAR-SLAM pozu güvenilir değil; rota güvenli durduruldu")
++        if not tracking or tracking_streak < 3:
++            heartbeat.set(0.0, 0.0, 0.0)
++            await asyncio.sleep(1.0 / NAV_ROUTE_COMMAND_HZ)
++            continue
++        live_goal = live.get("goal") or {}
++        if math.hypot(float(live_goal.get("x_m", math.inf)) - goal[0], float(live_goal.get("y_m", math.inf)) - goal[1]) > 0.02:
++            raise RuntimeError("Hedef yürütme sırasında değişti")
++        if require_live_route and not live.get("route_ok"):
++            raise RuntimeError("Canlı harita hedefe bilinen serbest alandan güvenli rota üretmiyor")
++        active_route = approved_route
++        if live.get("approval_mode") == "auto":
++            if not live.get("route_ok") or not live.get("approved"):
++                raise RuntimeError("Canlı harita güvenli rota üretmiyor")
++            active_route = live.get("route") or []
++        px, py = float(pose.get("x_m")), float(pose.get("y_m"))
++        goal_distance = math.hypot(goal[0] - px, goal[1] - py)
++        if goal_distance <= NAV_ROUTE_GOAL_TOLERANCE_M:
++            heartbeat.set(0.0, 0.0, 0.0)
++            break
++        if goal_distance < best_goal_distance - 0.03:
++            best_goal_distance = goal_distance
++            last_progress_at = time.monotonic()
++        elif time.monotonic() - last_progress_at >= NAV_ROUTE_PROGRESS_TIMEOUT_S:
++            raise RuntimeError("LiDAR-SLAM hedefe ilerleme doğrulamadı; rota güvenli durduruldu")
++        target, target_index, target_distance = _navigation_next_waypoint(active_route, pose)
++        speed_scale = max(0.50, min(1.0, target_distance / 0.40))
++        joy_x, joy_y, joy_r = _navigation_arc_command(
++            [px, py], target, float(pose.get("yaw_rad") or 0.0), NAV_ROUTE_JOY_MAG * speed_scale,
++        )
++        with _lidar_lock:
++            points = list(_lidar_points)
++            scan_fresh = _lidar_online and time.monotonic() - _lidar_last_scan_ts < 0.8
++        if not scan_fresh or len(points) < NAV_ROUTE_MIN_SCAN_POINTS:
++            raise RuntimeError("LiDAR taraması yetersiz/güncel değil; rota güvenli durduruldu")
++        direction_deg = math.degrees(math.atan2(-joy_x, joy_y)) % 360.0
++        obstacle_m = _get_lidar_distance_at_angle(points, direction_deg, 25.0)
++        if obstacle_m is not None and obstacle_m < NAV_ROUTE_OBSTACLE_STOP_M:
++            raise RuntimeError(f"Rota koridorunda {obstacle_m:.2f} m engel algılandı")
++        heartbeat.set(joy_x, joy_y, joy_r)
++        progress = max(0.0, min(1.0, 1.0 - goal_distance / initial_goal_distance))
++        _navigation_platform_status.update(
++            message=f"LiDAR-SLAM rota takibi · {target_index}/{len(active_route)-1} · %{progress*100:.0f}",
++            joy_x=round(joy_x, 3), joy_y=round(joy_y, 3), joy_r=round(joy_r, 3),
++            waypoint=target_index, waypoint_count=len(active_route) - 1, progress=round(progress, 3),
++            elapsed_s=round(time.monotonic() - started, 1), pose_yaw_deg=round(math.degrees(float(pose.get("yaw_rad") or 0.0)), 1),
++            obstacle_m=None if obstacle_m is None else round(obstacle_m, 3),
++        )
++        next_command += 1.0 / NAV_ROUTE_COMMAND_HZ
++        await asyncio.sleep(max(0.0, next_command - time.monotonic()))
++
++
++class _NavigationHeartbeat:
++    """10 Hz deadman feeder, decoupled from pose/map computation.
++
++    The route loop only *sets* the desired joystick. This task delivers it
++    every 100 ms; a value not refreshed within NAV_ROUTE_COMMAND_STALE_S is
++    sent as zero. Any refusal or transport failure is recorded and the
++    task stops, which the route loop turns into a safe abort.
++    """
++
++    def __init__(self, client: httpx.AsyncClient):
++        self.client = client
++        self.command = (0.0, 0.0, 0.0)
++        self.updated_at = time.monotonic()
++        self.error: str | None = None
++        self.sent = 0
++        self.task: asyncio.Task | None = None
++
++    def set(self, joy_x: float, joy_y: float, joy_r: float = 0.0) -> None:
++        self.command = (joy_x, joy_y, joy_r)
++        self.updated_at = time.monotonic()
++
++    def start(self) -> None:
++        self.task = asyncio.create_task(self._run())
++
++    async def stop(self) -> None:
++        if self.task is not None and not self.task.done():
++            self.task.cancel()
++            await asyncio.gather(self.task, return_exceptions=True)
++
++    async def _run(self) -> None:
++        next_beat = time.monotonic()
++        try:
++            while True:
++                if time.monotonic() - self.updated_at > NAV_ROUTE_COMMAND_STALE_S:
++                    joy = (0.0, 0.0, 0.0)
++                else:
++                    joy = self.command
++                response = await _navigation_send_heartbeat(self.client, *joy)
++                if response.status_code >= 400:
++                    detail = response.text.strip().replace("\n", " ")[:160]
++                    self.error = f"Omurilik hareket komutunu reddetti (HTTP {response.status_code}: {detail})"
++                    return
++                self.sent += 1
++                next_beat += 1.0 / NAV_ROUTE_COMMAND_HZ
++                await asyncio.sleep(max(0.0, next_beat - time.monotonic()))
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:  # noqa: BLE001 - any transport failure aborts the route
++            self.error = f"Hareket kalp atışı gönderilemedi: {type(exc).__name__}: {exc}"
++
++
+ async def _begin_navigation_execution(exploration: bool = False) -> dict:
+     """Run the common safety preflight and start exactly one route task.
+ 
+@@ -2228,7 +2304,7 @@ async def _begin_navigation_execution(exploration: bool = False) -> dict:
+     routes are restricted to known-free cells.
+     """
+     global _navigation_platform_task
+-    snapshot = _mapping_engine.snapshot(include_grid=False)
++    snapshot = await _navigation_snapshot()
+     route = snapshot.get("route") or []
+     if not snapshot.get("route_ok") or len(route) < 2:
+         raise ValueError("Yürütülebilir rota parçası yok")
+@@ -2267,7 +2343,7 @@ async def _begin_navigation_execution(exploration: bool = False) -> dict:
+ 
+     # Motor devreye girdikten sonra en az üç kabul edilmiş scan-match ile
+     # ölçülmüş poz bekle. Sabit (0,0,0) veya bayat harita pozu ile yürümek yok.
+-    current = _mapping_engine.snapshot(include_grid=False)
++    current = await _navigation_snapshot()
+     for _ in range(40):
+         if current.get("goal") != snapshot.get("goal"):
+             raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
+@@ -2276,7 +2352,7 @@ async def _begin_navigation_execution(exploration: bool = False) -> dict:
+         if readiness.get("navigation_2d") and pose.get("trusted"):
+             break
+         await asyncio.sleep(0.10)
+-        current = _mapping_engine.snapshot(include_grid=False)
++        current = await _navigation_snapshot()
+     else:
+         raise ValueError("LiDAR-SLAM güvenilir poz üretemedi; hareket başlatılmadı")
+ 
+@@ -2336,7 +2412,7 @@ async def _navigation_exploration_wait_ready() -> None:
+     """Require a live mapping session, fresh LiDAR and a tracked pose."""
+     deadline = time.monotonic() + NAV_EXPLORE_READY_TIMEOUT_S
+     while True:
+-        live = _mapping_engine.snapshot(include_grid=False)
++        live = await _navigation_snapshot()
+         if (live.get("mapping_session") or {}).get("state") != "MAPPING":
+             raise RuntimeError("Haritalama oturumu aktif değil")
+         pose = live.get("pose") or {}
+@@ -2360,7 +2436,7 @@ async def _run_navigation_exploration() -> None:
+     started = time.monotonic()
+     try:
+         while True:
+-            status = (_mapping_engine.snapshot(include_grid=False).get("exploration") or {})
++            status = ((await _navigation_snapshot()).get("exploration") or {})
+             if not status.get("active"):
+                 return
+             if int(status.get("legs") or 0) >= NAV_EXPLORE_MAX_LEGS:
+@@ -2422,7 +2498,7 @@ async def navigation_explore(request: Request):
+         stopped = await _stop_navigation_exploration(reason)
+         if not stopped:
+             await _cancel_navigation_platform_test(reason)
+-        status = _mapping_engine.snapshot(include_grid=False)
++        status = await _navigation_snapshot()
+         return JSONResponse({"ok": True, "stopped": stopped, "exploration": status.get("exploration"),
+                              "platform_test": dict(_navigation_platform_status)})
+     if action != "start":
+diff --git a/mapping_v2/engine.py b/mapping_v2/engine.py
+index 7b59ac8..4d8cf76 100644
+--- a/mapping_v2/engine.py
++++ b/mapping_v2/engine.py
+@@ -722,8 +722,10 @@ class MappingEngine:
+                 },
+                 **self._plan_status_locked(),
+             }
+-            if include_grid:
+-                result["grid"]["encoding"] = "rle-v1"
+-                result["grid"]["cells_rle"] = rle_encode(states)
+-                result["grid"]["confirmed_rle"] = rle_encode(confirmed.astype(np.int8))
+-            return result
++        if include_grid:
++            # states/confirmed are fresh arrays: encode outside the engine lock
++            # so route heartbeats and LiDAR ingestion are never held up by it.
++            result["grid"]["encoding"] = "rle-v1"
++            result["grid"]["cells_rle"] = rle_encode(states)
++            result["grid"]["confirmed_rle"] = rle_encode(confirmed.astype(np.int8))
++        return result
+diff --git a/mapping_v2/occupancy.py b/mapping_v2/occupancy.py
+index e6e784c..9af7203 100644
+--- a/mapping_v2/occupancy.py
++++ b/mapping_v2/occupancy.py
+@@ -236,17 +236,10 @@ class OccupancyGrid:
+ 
+ def rle_encode(values: np.ndarray) -> list[list[int]]:
+     """Compact a flat int grid for low-overhead browser transport."""
+-    flat = values.reshape(-1)
++    flat = np.asarray(values).reshape(-1)
+     if flat.size == 0:
+         return []
+-    encoded: list[list[int]] = []
+-    last, count = int(flat[0]), 1
+-    for raw in flat[1:]:
+-        value = int(raw)
+-        if value == last:
+-            count += 1
+-        else:
+-            encoded.append([last, count])
+-            last, count = value, 1
+-    encoded.append([last, count])
+-    return encoded
++    starts = np.flatnonzero(np.diff(flat)) + 1
++    bounds = np.concatenate(([0], starts, [flat.size]))
++    runs = np.diff(bounds)
++    return [[int(v), int(n)] for v, n in zip(flat[bounds[:-1]].tolist(), runs.tolist())]
