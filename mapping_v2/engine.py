@@ -10,6 +10,7 @@ from dataclasses import asdict
 import numpy as np
 
 from .contracts import ImuSample, LidarScan, Pose2D, TofSample
+from .exploration import ExplorationConfig, select_frontier_goals
 from .filters import LidarOutlierFilter
 from .occupancy import GridConfig, OccupancyGrid, rle_encode
 from .planner import PlanResult, plan_route
@@ -65,6 +66,8 @@ class MappingEngine:
         self.mapping_finished_at: float | None = None
         self.mapping_archive_id: str | None = None
         self.mapping_saved_at: str | None = None
+        self.exploration_config = ExplorationConfig()
+        self._exploration = self._idle_exploration()
 
     def ingest_lidar(self, scan: LidarScan) -> bool:
         with self._lock:
@@ -292,6 +295,7 @@ class MappingEngine:
 
     def clear_map(self) -> None:
         with self._lock:
+            self.stop_exploration("Harita temizlendi")
             self._reset_map_locked()
             self.mapping_state = "LIVE_PREVIEW"
             self.mapping_label = ""
@@ -326,6 +330,7 @@ class MappingEngine:
 
     def start_mapping_session(self, label: str = "Ev Haritası") -> dict:
         with self._lock:
+            self.stop_exploration("Yeni haritalama oturumu başlatıldı")
             self._reset_map_locked()
             self.mapping_state = "MAPPING"
             self.mapping_label = str(label).strip()[:80] or "Ev Haritası"
@@ -344,6 +349,7 @@ class MappingEngine:
                 raise ValueError("aktif haritalama oturumu yok")
             if self.grid.scan_count < 3 or not np.any(self.grid.observed):
                 raise ValueError("kaydetmek için yeterli LiDAR taraması yok")
+            self.stop_exploration("Haritalama bitirildi")
             corrected_poses = self.pose_graph.finalize()
             if self.pose_graph.optimized and corrected_poses:
                 # Loop constraints alter historic poses.  Rebuild once from
@@ -417,6 +423,7 @@ class MappingEngine:
                 raise ValueError("harita orijini bu robot yapılandırmasıyla uyuşmuyor")
             if pose.shape != (3,) or not np.all(np.isfinite(pose)) or not np.all(np.isfinite(log_odds)):
                 raise ValueError("harita sayısal verisi geçersiz")
+            self.stop_exploration("Kayıtlı harita yüklendi")
             self._reset_map_locked()
             self.grid.log_odds[:, :] = np.clip(log_odds, self.grid.config.log_min, self.grid.config.log_max)
             self.grid.observed[:, :] = observed
@@ -436,6 +443,122 @@ class MappingEngine:
             self._archived_global_status = dict(archived_status) if isinstance(archived_status, dict) else None
             self._revision += 1
             return self._mapping_status_locked()
+
+    # ── Supervised frontier exploration (state only; motion is in apex_server) ──
+    @staticmethod
+    def _idle_exploration() -> dict:
+        return {
+            "active": False, "state": "IDLE", "message": "Keşif kapalı",
+            "legs": 0, "started_at": None, "finished_at": None,
+            "current_goal": None, "attempted": [], "candidates": [],
+            "frontier_cells": 0, "clusters": 0,
+        }
+
+    def exploring(self) -> bool:
+        with self._lock:
+            return bool(self._exploration["active"])
+
+    def start_exploration(self, max_path_m: float | None = None) -> dict:
+        with self._lock:
+            if self.mapping_state != "MAPPING":
+                raise ValueError("keşif yalnız aktif haritalama oturumunda başlatılabilir")
+            if self._exploration["active"]:
+                raise ValueError("keşif zaten çalışıyor")
+            if max_path_m is not None:
+                if not math.isfinite(max_path_m) or max_path_m < 0.5:
+                    raise ValueError("keşif rota sınırı geçersiz")
+                cfg = self.exploration_config
+                self.exploration_config = ExplorationConfig(**{**cfg.__dict__, "max_path_m": float(max_path_m)})
+            self._exploration = {
+                **self._idle_exploration(),
+                "active": True, "state": "RUNNING", "message": "Keşif başlatıldı",
+                "started_at": time.time(),
+            }
+            self.goal = None
+            self.plan = None
+            self.approved = False
+            self.decision = "EXPLORATION"
+            self._revision += 1
+            return self._exploration_status_locked()
+
+    def stop_exploration(self, message: str, state: str = "STOPPED") -> dict:
+        """Idempotent: the first stop reason wins, later calls are no-ops."""
+        with self._lock:
+            if self._exploration["active"]:
+                self._exploration.update(
+                    active=False, state=state, message=str(message)[:200],
+                    finished_at=time.time(),
+                )
+                self.goal = None
+                self.plan = None
+                self.approved = False
+                self.decision = "NO_GOAL"
+                self._revision += 1
+            return self._exploration_status_locked()
+
+    def explore_next_goal(self) -> dict:
+        """Select the next frontier goal and plan a known-free route to it."""
+        with self._lock:
+            if not self._exploration["active"]:
+                raise ValueError("keşif çalışmıyor")
+            if self.mapping_state != "MAPPING":
+                raise ValueError("haritalama oturumu aktif değil")
+            cfg = self.exploration_config
+            attempted = [tuple(point) for point in self._exploration["attempted"]]
+            selection = select_frontier_goals(self.grid, (self.pose.x_m, self.pose.y_m), cfg, attempted)
+            self._exploration.update(
+                frontier_cells=selection.frontier_cells, clusters=selection.clusters,
+                candidates=[
+                    {"x_m": c.goal_world[0], "y_m": c.goal_world[1], "cluster_cells": c.cluster_cells,
+                     "path_m": c.path_cost_m}
+                    for c in selection.candidates
+                ],
+            )
+            result = {"status": selection.status, "message": selection.message, "goal": None}
+            for candidate in selection.candidates:
+                plan = plan_route(
+                    self.grid, (self.pose.x_m, self.pose.y_m), candidate.goal_world,
+                    footprint_radius_m=cfg.footprint_radius_m,
+                    allow_unknown=False, unknown_clearance_m=cfg.unknown_clearance_m,
+                )
+                self._exploration["attempted"].append(list(candidate.goal_world))
+                if plan.ok and plan.unknown_ratio == 0.0 and plan.length_m <= cfg.max_path_m:
+                    self.goal = candidate.goal_world
+                    self.plan = plan
+                    self.approved = False
+                    self.decision = "EXPLORATION_GOAL"
+                    self._exploration.update(
+                        current_goal={"x_m": candidate.goal_world[0], "y_m": candidate.goal_world[1],
+                                      "cluster_cells": candidate.cluster_cells, "path_m": plan.length_m},
+                        message=f"Keşif hedefi {len(self._exploration['attempted'])}: "
+                                f"{plan.length_m:.2f} m, sınır {candidate.cluster_cells} hücre",
+                    )
+                    result.update(status="GOAL", goal=dict(self._exploration["current_goal"]),
+                                  route_length_m=plan.length_m)
+                    break
+            else:
+                if selection.status == "GOAL":
+                    result.update(status="NO_REACHABLE",
+                                  message="Aday sınır hedeflerinin hiçbirine bilinen serbest alandan rota yok")
+            del self._exploration["attempted"][:-60]
+            self._revision += 1
+            return result
+
+    def exploration_leg_finished(self, state: str, message: str) -> dict:
+        with self._lock:
+            if self._exploration["active"]:
+                self._exploration["legs"] += 1
+                self._exploration["message"] = f"Bacak {self._exploration['legs']}: {state} · {message}"[:200]
+                self._exploration["current_goal"] = None
+                self._revision += 1
+            return self._exploration_status_locked()
+
+    def _exploration_status_locked(self) -> dict:
+        status = dict(self._exploration)
+        status["attempted"] = [list(p) for p in self._exploration["attempted"][-30:]]
+        status["candidates"] = list(self._exploration["candidates"])
+        status["max_path_m"] = self.exploration_config.max_path_m
+        return status
 
     def _global_slam_ready_locked(self) -> bool:
         return bool(self._archived_global_slam or (self.pose_graph.optimized and self.pose_graph.loop_count > 0))
@@ -469,7 +592,15 @@ class MappingEngine:
             return
         old_signature = self._route_signature(self.plan)
         was_approved = self.approved
-        self.plan = plan_route(self.grid, (self.pose.x_m, self.pose.y_m), self.goal)
+        if self._exploration["active"]:
+            cfg = self.exploration_config
+            self.plan = plan_route(
+                self.grid, (self.pose.x_m, self.pose.y_m), self.goal,
+                footprint_radius_m=cfg.footprint_radius_m,
+                allow_unknown=False, unknown_clearance_m=cfg.unknown_clearance_m,
+            )
+        else:
+            self.plan = plan_route(self.grid, (self.pose.x_m, self.pose.y_m), self.goal)
         same_route = old_signature == self._route_signature(self.plan)
         self.approved = bool(preserve_approval_if_same and was_approved and same_route)
         if not self.plan.ok:
@@ -571,6 +702,7 @@ class MappingEngine:
                 },
                 "pose_graph": self._pose_graph_status_locked(),
                 "mapping_session": self._mapping_status_locked(),
+                "exploration": self._exploration_status_locked(),
                 "fusion_readiness": {
                     "navigation_2d": navigation_ready,
                     "local_slam": self.pose.trusted,

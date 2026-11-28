@@ -101,6 +101,20 @@
                 <div class="note">Başlat yeni ve temiz bir aktif alt harita açar. Kırmızı ölçümler tekrar doğrulanınca siyah kesin duvara dönüşür. Bitir, haritayı dondurup Pi diskine atomik olarak kaydeder.</div>
             </section>
             <section class="card">
+                <h2>OTONOM KEŞİF</h2>
+                <div class="grid2">
+                    <button id="exploreStartBtn" class="primary" onclick="startExploration()" disabled>KEŞFİ BAŞLAT</button>
+                    <button id="exploreStopBtn" class="danger" onclick="stopExploration()">KEŞFİ DURDUR</button>
+                </div>
+                <div class="status-list" style="margin-top:8px">
+                    <div class="row"><span>KEŞİF</span><strong id="exploreState">IDLE</strong></div>
+                    <div class="row"><span>BACAK</span><strong id="exploreLegs">0</strong></div>
+                    <div class="row"><span>SINIR</span><strong id="exploreFrontier">--</strong></div>
+                    <div class="row"><span>HEDEF</span><strong id="exploreGoal">--</strong></div>
+                </div>
+                <div class="note" id="exploreMessage">Yalnız aktif haritalama oturumunda çalışır. Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
+            </section>
+            <section class="card">
                 <h2>HEDEF & ROTA</h2>
                 <div class="grid2">
                     <button id="manualBtn" class="active" onclick="setMode('manual')">MANUEL ONAY</button>
@@ -228,6 +242,9 @@
             ctx.strokeStyle='#00e5b0';ctx.lineWidth=3;ctx.shadowColor='#00e5b0';ctx.shadowBlur=8;ctx.beginPath();
             navState.route.forEach((p,i)=>{const [sx,sy]=worldToScreen(Number(p[0]),Number(p[1]),tr);i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy)});ctx.stroke();ctx.shadowBlur=0;
         }
+        const ex=navState.exploration||{};
+        (ex.attempted||[]).forEach(p=>{const [ax,ay]=worldToScreen(Number(p[0]),Number(p[1]),tr);ctx.strokeStyle='rgba(150,160,165,.7)';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(ax-4,ay-4);ctx.lineTo(ax+4,ay+4);ctx.moveTo(ax+4,ay-4);ctx.lineTo(ax-4,ay+4);ctx.stroke();});
+        (ex.candidates||[]).forEach(c=>{const [cx,cy]=worldToScreen(Number(c.x_m),Number(c.y_m),tr);ctx.fillStyle='rgba(0,229,176,.85)';ctx.beginPath();ctx.arc(cx,cy,4,0,Math.PI*2);ctx.fill();});
         if(navState.goal){const [gx,gy]=worldToScreen(navState.goal.x_m,navState.goal.y_m,tr);ctx.save();ctx.translate(gx,gy);ctx.rotate(Math.PI/4);ctx.fillStyle='#ff9d22';ctx.fillRect(-7,-7,14,14);ctx.restore();}
         const [rx,ry]=worldToScreen(tr.pose.x_m,tr.pose.y_m,tr);ctx.save();ctx.translate(rx,ry);ctx.rotate(-Number(tr.pose.yaw_rad||0));ctx.fillStyle='#e60000';ctx.beginPath();ctx.moveTo(0,-15);ctx.lineTo(-10,10);ctx.lineTo(10,10);ctx.closePath();ctx.fill();
         ctx.strokeStyle='#ff9d22';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(0,-18);ctx.lineTo(0,-30);ctx.stroke();ctx.restore();
@@ -354,6 +371,14 @@
         document.getElementById('mappingArchive').textContent=session.archive_id||'--';
         document.getElementById('mappingStartBtn').disabled=session.state==='MAPPING';
         document.getElementById('mappingFinishBtn').disabled=session.state!=='MAPPING';
+        const ex=state.exploration||{};
+        document.getElementById('exploreState').textContent=ex.state||'IDLE';
+        document.getElementById('exploreState').style.color=ex.active?'var(--cyan)':(['ABORTED','BLOCKED','NO_REACHABLE'].includes(ex.state)?'var(--orange)':'');
+        document.getElementById('exploreLegs').textContent=ex.legs||0;
+        document.getElementById('exploreFrontier').textContent=ex.clusters?`${ex.clusters} küme · ${ex.frontier_cells} hücre`:'--';
+        document.getElementById('exploreGoal').textContent=ex.current_goal?`${Number(ex.current_goal.x_m).toFixed(2)} / ${Number(ex.current_goal.y_m).toFixed(2)} m`:'--';
+        if(ex.message)document.getElementById('exploreMessage').textContent=ex.message;
+        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state!=='MAPPING'||!!test.active;
         const ready=state.fusion_readiness||{};
         setReady('ready2d',ready.navigation_2d);setReady('readyLocalSlam',ready.local_slam);setReady('readySlam',ready.global_slam);setReady('ready3d',ready.sparse_3d);setReady('readySemantic',ready.camera_semantic);
         document.getElementById('fusionBlockers').textContent=(ready.blockers||[]).length?`BEKLEYEN: ${(ready.blockers||[]).join(' · ')}`:'TÜM FÜZYON KAPILARI HAZIR';
@@ -388,6 +413,14 @@
             await postJson('/api/navigation/mapping/start',{name});
             setLog('Yeni haritalama oturumu başladı; LiDAR scan matching aktif.','ok');
         }catch(e){setLog(`Haritalama başlatılamadı: ${e.message}`,'bad')}
+    }
+    async function startExploration(){
+        try{await postJson('/api/navigation/explore',{action:'start'});setLog('Otonom keşif başladı; ilk sınır hedefi seçiliyor.','ok')}
+        catch(e){setLog(`Keşif başlatılamadı: ${e.message}`,'bad')}
+    }
+    async function stopExploration(){
+        try{await postJson('/api/navigation/explore',{action:'stop',reason:'Operatör konsoldan durdurdu'});setLog('Keşif durduruldu; robot durdu.','ok')}
+        catch(e){setLog(`Keşif durdurulamadı: ${e.message}`,'bad')}
     }
     async function finishMapping(){
         try{

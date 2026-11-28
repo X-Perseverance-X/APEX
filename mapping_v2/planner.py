@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .exploration import dilate
 from .occupancy import OccupancyGrid, bresenham
 
 
@@ -23,21 +24,7 @@ class PlanResult:
 
 
 def inflate_obstacles(states: np.ndarray, radius_cells: int) -> np.ndarray:
-    occupied = np.argwhere(states >= 100)
-    blocked = np.zeros_like(states, dtype=np.bool_)
-    h, w = states.shape
-    offsets = [
-        (dx, dy)
-        for dy in range(-radius_cells, radius_cells + 1)
-        for dx in range(-radius_cells, radius_cells + 1)
-        if dx * dx + dy * dy <= radius_cells * radius_cells
-    ]
-    for gy, gx in occupied:
-        for dx, dy in offsets:
-            nx, ny = int(gx + dx), int(gy + dy)
-            if 0 <= nx < w and 0 <= ny < h:
-                blocked[ny, nx] = True
-    return blocked
+    return dilate(states >= 100, radius_cells)
 
 
 def _clear_start_footprint(
@@ -97,7 +84,15 @@ def plan_route(
     footprint_radius_m: float = 0.38,
     unknown_cost: float = 3.5,
     max_expansions: int = 60000,
+    allow_unknown: bool = True,
+    unknown_clearance_m: float = 0.0,
 ) -> PlanResult:
+    """Plan a footprint-safe route.
+
+    ``allow_unknown=False`` (exploration) treats unknown/uncertain cells,
+    dilated by ``unknown_clearance_m``, as hard obstacles so the route stays
+    entirely inside space the LiDAR has measured as free.
+    """
     states = grid.states()
     start, goal = grid.world_to_grid(*start_world), grid.world_to_grid(*goal_world)
     if not grid.in_bounds(*goal):
@@ -110,6 +105,11 @@ def plan_route(
     blocked = inflate_obstacles(planning_states, radius_cells)
     if blocked[goal[1], goal[0]]:
         return PlanResult(False, "GOAL_BLOCKED", "Hedef robot ayak izi güvenlik payıyla engel içinde", [], 0.0, 1.0, 0)
+    if not allow_unknown:
+        clearance_cells = max(0, math.ceil(unknown_clearance_m / grid.config.resolution_m))
+        blocked |= dilate(planning_states < 0, clearance_cells)
+        if blocked[goal[1], goal[0]]:
+            return PlanResult(False, "GOAL_UNKNOWN", "Hedef bilinmeyen alana fazla yakın", [], 0.0, 1.0, 0)
 
     neighbours = (
         (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),

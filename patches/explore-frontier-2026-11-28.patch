@@ -1,0 +1,697 @@
+diff --git a/apex_server.py b/apex_server.py
+index c1b65bd..f39dfdc 100644
+--- a/apex_server.py
++++ b/apex_server.py
+@@ -483,7 +483,26 @@ NAV_ROUTE_GAIT_LEN_MM = 32
+ NAV_ROUTE_GAIT_LIFT_MM = 12
+ NAV_ROUTE_GAIT_CYCLE_MS = 1800  # duration, so larger is slower
+ NAV_PLATFORM_TEST_MIN_BATTERY_V = 10.2
++# Supervised frontier exploration: chains short known-free routes. Every leg
++# uses the guarded route executor above; exploration only picks the goals.
++NAV_EXPLORE_MAX_LEGS = int(os.environ.get("APEX_NAV_EXPLORE_MAX_LEGS", "25"))
++NAV_EXPLORE_MAX_DURATION_S = float(os.environ.get("APEX_NAV_EXPLORE_MAX_DURATION_S", "1200"))
++NAV_EXPLORE_SETTLE_S = float(os.environ.get("APEX_NAV_EXPLORE_SETTLE_S", "2.0"))
++NAV_EXPLORE_READY_TIMEOUT_S = 4.0
++# A leg must fit both the route length limit and the executor's time budget.
++NAV_EXPLORE_MAX_PATH_M = min(
++    float(os.environ.get("APEX_NAV_EXPLORE_MAX_PATH_M", "3.1")),
++    NAV_ROUTE_MAX_LENGTH_M - 0.2,
++    0.9 * NAV_ROUTE_MAX_DURATION_S * NAV_ROUTE_FULL_SPEED_MPS * NAV_ROUTE_JOY_MAG,
++)
++# Operator commands that touch the legs end exploration immediately.
++NAV_EXPLORE_INTERVENTION_PATHS = frozenset({
++    "/joy", "/mode", "/bodyIk", "/params", "/manual", "/homePreview", "/goHome",
++    "/saveCalib", "/saveHome", "/legServo", "/legPose", "/legMountPose", "/legHomePose",
++    "/legOff", "/legOn",
++})
+ _navigation_platform_task: asyncio.Task | None = None
++_navigation_explore_task: asyncio.Task | None = None
+ _navigation_platform_status = {
+     "state": "IDLE", "active": False, "message": "Rota yürütücüsü hazır",
+     "max_duration_s": NAV_ROUTE_MAX_DURATION_S,
+@@ -1353,6 +1372,8 @@ async def lidar_motor(state: str | None = None):
+         })
+     if state not in {"0", "1"}:
+         return JSONResponse({"error": "state 0 veya 1 olmalı"}, status_code=400)
++    if state == "0":
++        await _stop_navigation_exploration("LiDAR motoru kapatıldı; keşif durduruldu")
+     return JSONResponse(await _set_lidar_motor(state == "1"))
+ 
+ # ─── AI TAKİP (kişi takibi) — detection_hud.py bu bayrağı /telemetry üzerinden
+@@ -1364,6 +1385,8 @@ async def ai_tracking(state: str = "1"):
+     global _ai_tracking_enabled
+     requested = (state == "1")
+     if requested:
++        if _navigation_exploring():
++            return JSONResponse({"enabled": False, "error": "Keşif çalışıyor; önce durdurun"}, status_code=409)
+         tracking = await _vision_tracking_status()
+         if tracking.get("state") != "locked" or not tracking.get("visible"):
+             _ai_tracking_enabled = False
+@@ -1477,8 +1500,8 @@ async def ws_vision_control(ws: WebSocket):
+ async def lidar_nav(state: str = "1"):
+     global _lidar_nav_enabled, _ai_tracking_enabled
+     if state == "1":
+-        if _navigation_platform_status.get("active"):
+-            return JSONResponse({"error": "Rota testi çalışıyor; önce durdurun"}, status_code=409)
++        if _navigation_platform_status.get("active") or _navigation_exploring():
++            return JSONResponse({"error": "Rota testi/keşif çalışıyor; önce durdurun"}, status_code=409)
+         try:
+             telemetry = await _motion_start_telemetry()
+         except RuntimeError as exc:
+@@ -1766,6 +1789,8 @@ async def navigation_maps():
+ async def navigation_mapping_start(request: Request):
+     if _mapping_engine is None:
+         return _navigation_unavailable()
++    if _navigation_exploring():
++        return JSONResponse({"ok": False, "error": "Önce keşfi durdurun"}, status_code=409)
+     if _navigation_platform_status.get("active"):
+         return JSONResponse({"ok": False, "error": "Rota yürütülürken haritalama sıfırlanamaz"}, status_code=409)
+     try:
+@@ -1788,6 +1813,9 @@ async def navigation_mapping_start(request: Request):
+ async def navigation_mapping_finish():
+     if _mapping_engine is None or _map_archive is None:
+         return _navigation_unavailable()
++    await _stop_navigation_exploration("Haritalama bitirildi; keşif durduruldu")
++    if _navigation_platform_status.get("active"):
++        await _cancel_navigation_platform_test("Haritalama bitirildi")
+     try:
+         async with _mapping_archive_lock:
+             # Loop detection, graph relaxation and grid rebuilding are bounded,
+@@ -1810,8 +1838,8 @@ async def navigation_mapping_finish():
+ async def navigation_mapping_load(request: Request):
+     if _mapping_engine is None or _map_archive is None:
+         return _navigation_unavailable()
+-    if _navigation_platform_status.get("active"):
+-        return JSONResponse({"ok": False, "error": "Rota yürütülürken harita değiştirilemez"}, status_code=409)
++    if _navigation_platform_status.get("active") or _navigation_exploring():
++        return JSONResponse({"ok": False, "error": "Rota/keşif çalışırken harita değiştirilemez"}, status_code=409)
+     try:
+         payload = await request.json()
+         map_id = str(payload["map_id"])
+@@ -2031,7 +2059,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
+     return target, target_index, math.hypot(float(target[0]) - px, float(target[1]) - py)
+ 
+ 
+-async def _run_navigation_platform_test(route: list[list[float]], previous_params: dict) -> None:
++async def _run_navigation_platform_test(
++    route: list[list[float]], previous_params: dict, require_live_route: bool = False,
++) -> None:
+     """Follow a planned route using live LiDAR-SLAM pose feedback.
+ 
+     Time is only a watchdog. Direction and arrival are recomputed from the
+@@ -2121,6 +2151,8 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+                 live_goal = live.get("goal") or {}
+                 if math.hypot(float(live_goal.get("x_m", math.inf)) - goal[0], float(live_goal.get("y_m", math.inf)) - goal[1]) > 0.02:
+                     raise RuntimeError("Hedef yürütme sırasında değişti")
++                if require_live_route and not live.get("route_ok"):
++                    raise RuntimeError("Canlı harita hedefe bilinen serbest alandan güvenli rota üretmiyor")
+                 active_route = approved_route
+                 if live.get("approval_mode") == "auto":
+                     if not live.get("route_ok") or not live.get("approved"):
+@@ -2182,8 +2214,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+         _navigation_platform_task = None
+ 
+ 
+-async def _begin_navigation_execution() -> dict:
+-    """Run the common safety preflight and start exactly one route task."""
++async def _begin_navigation_execution(exploration: bool = False) -> dict:
++    """Run the common safety preflight and start exactly one route task.
++
++    ``exploration=True`` never auto-clears a latched ESP failsafe (a failsafe
++    must end exploration) and accepts a fresh replan because exploration
++    routes are restricted to known-free cells.
++    """
+     global _navigation_platform_task
+     snapshot = _mapping_engine.snapshot(include_grid=False)
+     route = snapshot.get("route") or []
+@@ -2193,7 +2230,7 @@ async def _begin_navigation_execution() -> dict:
+         raise ValueError("Rota zaten yürütülüyor")
+ 
+     try:
+-        telemetry = await _motion_start_telemetry()
++        telemetry = await (_navigation_read_telemetry() if exploration else _motion_start_telemetry())
+     except RuntimeError as exc:
+         raise ValueError(str(exc)) from exc
+     safety_error = _navigation_telemetry_error(telemetry)
+@@ -2242,7 +2279,7 @@ async def _begin_navigation_execution() -> dict:
+     if current.get("goal") != snapshot.get("goal"):
+         raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
+     if current.get("route") != route:
+-        if current.get("approval_mode") != "auto":
++        if current.get("approval_mode") != "auto" and not exploration:
+             raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
+         route = current.get("route") or []
+     if not current.get("route_ok") or len(route) < 2:
+@@ -2257,15 +2294,169 @@ async def _begin_navigation_execution() -> dict:
+         message="LiDAR güvenlikli rota yürütme başlatılıyor",
+         max_duration_s=NAV_ROUTE_MAX_DURATION_S,
+     )
+-    _navigation_platform_task = asyncio.create_task(_run_navigation_platform_test(route, previous_params))
++    _navigation_platform_task = asyncio.create_task(
++        _run_navigation_platform_test(route, previous_params, require_live_route=exploration)
++    )
+     return {**result, "platform_test": dict(_navigation_platform_status)}
+ 
+ 
++def _navigation_exploring() -> bool:
++    task = _navigation_explore_task
++    return bool(
++        (_mapping_engine is not None and _mapping_engine.exploring())
++        or (task is not None and not task.done())
++    )
++
++
++async def _stop_navigation_exploration(reason: str, state: str = "STOPPED") -> bool:
++    """Stop exploration and any leg it is driving. Safe to call repeatedly."""
++    global _navigation_explore_task
++    if not _navigation_exploring():
++        return False
++    task = _navigation_explore_task
++    # Record the reason first: the cancelled task's own handler is a no-op.
++    if _mapping_engine is not None:
++        _mapping_engine.stop_exploration(reason, state)
++    if task is not None and not task.done() and task is not asyncio.current_task():
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++    _navigation_explore_task = None
++    await _cancel_navigation_platform_test(reason)
++    log.info(f"[NAV-EXPLORE] Durduruldu: {reason}")
++    return True
++
++
++async def _navigation_exploration_wait_ready() -> None:
++    """Require a live mapping session, fresh LiDAR and a tracked pose."""
++    deadline = time.monotonic() + NAV_EXPLORE_READY_TIMEOUT_S
++    while True:
++        live = _mapping_engine.snapshot(include_grid=False)
++        if (live.get("mapping_session") or {}).get("state") != "MAPPING":
++            raise RuntimeError("Haritalama oturumu aktif değil")
++        pose = live.get("pose") or {}
++        local_slam = live.get("local_slam") or {}
++        lidar_state = (live.get("sensors") or {}).get("lidar") or {}
++        map_age = local_slam.get("map_age_s")
++        with _lidar_lock:
++            scan_fresh = _lidar_online and time.monotonic() - _lidar_last_scan_ts < 0.8
++            enough_points = len(_lidar_points) >= NAV_ROUTE_MIN_SCAN_POINTS
++        if (scan_fresh and enough_points and lidar_state.get("fresh") and pose.get("trusted")
++                and local_slam.get("state") == "TRACKING" and map_age is not None and map_age < 1.0):
++            return
++        if time.monotonic() >= deadline:
++            raise RuntimeError("LiDAR veya LiDAR-SLAM pozu bayat; keşif durduruldu")
++        await asyncio.sleep(0.10)
++
++
++async def _run_navigation_exploration() -> None:
++    """Pick a frontier, drive one guarded leg, let the map settle, repeat."""
++    global _navigation_explore_task
++    started = time.monotonic()
++    try:
++        while True:
++            status = (_mapping_engine.snapshot(include_grid=False).get("exploration") or {})
++            if not status.get("active"):
++                return
++            if int(status.get("legs") or 0) >= NAV_EXPLORE_MAX_LEGS:
++                _mapping_engine.stop_exploration(
++                    f"{NAV_EXPLORE_MAX_LEGS} bacak sınırına ulaşıldı; harita korunuyor", "LIMIT")
++                return
++            if time.monotonic() - started >= NAV_EXPLORE_MAX_DURATION_S:
++                _mapping_engine.stop_exploration(
++                    f"{NAV_EXPLORE_MAX_DURATION_S/60:.0f} dakika keşif süresi doldu; harita korunuyor", "LIMIT")
++                return
++            await _navigation_exploration_wait_ready()
++            selection = await asyncio.to_thread(_mapping_engine.explore_next_goal)
++            if selection["status"] != "GOAL":
++                final_state = "COMPLETE" if selection["status"] == "COMPLETE" else "NO_REACHABLE"
++                _mapping_engine.stop_exploration(selection["message"], final_state)
++                return
++            await _begin_navigation_execution(exploration=True)
++            leg = _navigation_platform_task
++            if leg is not None:
++                await leg
++            leg_state = str(_navigation_platform_status.get("state") or "UNKNOWN")
++            leg_message = str(_navigation_platform_status.get("message") or "")
++            _mapping_engine.exploration_leg_finished(leg_state, leg_message)
++            if leg_state != "COMPLETED":
++                _mapping_engine.stop_exploration(f"Bacak tamamlanmadı: {leg_message}", "ABORTED")
++                return
++            _mapping_engine.clear_goal()
++            await asyncio.sleep(NAV_EXPLORE_SETTLE_S)
++    except asyncio.CancelledError:
++        _mapping_engine.stop_exploration("Keşif operatör tarafından durduruldu", "STOPPED")
++        raise
++    except Exception as exc:
++        detail = str(exc).strip() or type(exc).__name__
++        _mapping_engine.stop_exploration(f"Güvenli duruş: {detail}", "ABORTED")
++        log.warning(f"[NAV-EXPLORE] Durduruldu: {type(exc).__name__}: {detail}")
++    finally:
++        leg = _navigation_platform_task
++        if leg is not None and not leg.done() and leg is not asyncio.current_task():
++            leg.cancel()
++            await asyncio.gather(leg, return_exceptions=True)
++            await _navigation_send_stop()
++        if _navigation_explore_task is asyncio.current_task():
++            _navigation_explore_task = None
++
++
++@app.post("/api/navigation/explore")
++async def navigation_explore(request: Request):
++    """Start/stop supervised frontier exploration inside a mapping session."""
++    global _navigation_explore_task
++    if _mapping_engine is None:
++        return _navigation_unavailable()
++    try:
++        payload = await request.json()
++    except Exception:
++        payload = {}
++    action = str(payload.get("action") or "").strip().lower()
++    if action == "stop":
++        reason = str(payload.get("reason") or "Operatör keşfi durdurdu")[:160]
++        stopped = await _stop_navigation_exploration(reason)
++        if not stopped:
++            await _cancel_navigation_platform_test(reason)
++        status = _mapping_engine.snapshot(include_grid=False)
++        return JSONResponse({"ok": True, "stopped": stopped, "exploration": status.get("exploration"),
++                             "platform_test": dict(_navigation_platform_status)})
++    if action != "start":
++        return JSONResponse({"ok": False, "error": "action start veya stop olmalı"}, status_code=400)
++    if _navigation_exploring():
++        return JSONResponse({"ok": False, "error": "Keşif zaten çalışıyor"}, status_code=409)
++    if _navigation_platform_status.get("active") or (
++            _navigation_platform_task is not None and not _navigation_platform_task.done()):
++        return JSONResponse({"ok": False, "error": "Önce aktif rotayı durdurun"}, status_code=409)
++    if _lidar_nav_enabled or _ai_tracking_enabled:
++        return JSONResponse({"ok": False, "error": "LiDAR yürüyüşü/AI takip açıkken keşif başlatılamaz"},
++                            status_code=409)
++    try:
++        status = _mapping_engine.start_exploration(NAV_EXPLORE_MAX_PATH_M)
++    except ValueError as exc:
++        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
++    try:
++        telemetry = await _navigation_read_telemetry()
++        safety_error = _navigation_telemetry_error(telemetry)
++    except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
++        safety_error = str(exc) or "Omurilik telemetrisi okunamadı"
++    if safety_error:
++        status = _mapping_engine.stop_exploration(f"Ön kontrol: {safety_error}", "BLOCKED")
++        return JSONResponse({"ok": False, "error": safety_error, "exploration": status}, status_code=409)
++    _navigation_platform_status.clear()
++    _navigation_platform_status.update(
++        state="IDLE", active=False, message="Keşif ilk hedefi seçiyor",
++        max_duration_s=NAV_ROUTE_MAX_DURATION_S,
++    )
++    _navigation_explore_task = asyncio.create_task(_run_navigation_exploration())
++    log.info("[NAV-EXPLORE] Başlatıldı")
++    return JSONResponse({"ok": True, "exploration": status})
++
++
+ @app.post("/api/navigation/goal")
+ async def navigation_goal(request: Request):
+     if _mapping_engine is None:
+         return _navigation_unavailable()
+     try:
++        await _stop_navigation_exploration("Operatör yeni hedef seçti; keşif durduruldu")
+         if _navigation_platform_status.get("active"):
+             await _cancel_navigation_platform_test("Yeni hedef seçildi")
+         payload = await request.json()
+@@ -2290,6 +2481,7 @@ async def navigation_mode(request: Request):
+     if _mapping_engine is None:
+         return _navigation_unavailable()
+     try:
++        await _stop_navigation_exploration("Onay modu değişti; keşif durduruldu")
+         payload = await request.json()
+         result = _mapping_engine.set_approval_mode(str(payload["mode"]))
+         if result.get("approved") and result.get("approval_mode") == "auto":
+@@ -2304,6 +2496,8 @@ async def navigation_mode(request: Request):
+ async def navigation_approve():
+     if _mapping_engine is None:
+         return _navigation_unavailable()
++    if _navigation_exploring():
++        return JSONResponse({"ok": False, "error": "Keşif çalışırken elle rota onayı kapalı"}, status_code=409)
+     try:
+         return JSONResponse({"ok": True, **await _begin_navigation_execution()})
+     except ValueError as exc:
+@@ -2316,6 +2510,7 @@ async def navigation_approve():
+ async def navigation_clear():
+     if _mapping_engine is None:
+         return _navigation_unavailable()
++    await _stop_navigation_exploration("Hedef/rota temizlendi; keşif durduruldu")
+     await _cancel_navigation_platform_test("Hedef/rota temizlendi")
+     return JSONResponse({"ok": True, **_mapping_engine.clear_goal(), "platform_test": dict(_navigation_platform_status)})
+ 
+@@ -3080,9 +3275,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
+     except Exception as e:
+         return JSONResponse({"error": str(e)}, status_code=500)
+ 
++def _explore_intervention(path: str, query: dict) -> bool:
++    if path not in NAV_EXPLORE_INTERVENTION_PATHS:
++        return False
++    if path in {"/joy", "/bodyIk"} and query.get("source", "manual") != "manual":
++        return False  # AI/LiDAR helpers are gated separately; not an operator action
++    if path == "/joy":
++        try:
++            return any(abs(float(query.get(key, 0) or 0)) > 1e-6 for key in ("x", "y", "r"))
++        except (TypeError, ValueError):
++            return True
++    return True
++
++
+ async def _operator_proxy(path: str, query: dict):
+     global _lidar_nav_enabled, _ai_tracking_enabled
+     query = dict(query)
++    if _navigation_exploring() and _explore_intervention(path, query):
++        await _stop_navigation_exploration(f"Operatör müdahalesi ({path}); keşif durduruldu")
++        if path == "/joy":
++            return JSONResponse(
++                {"error": "Keşif operatör müdahalesiyle durduruldu; robot duruyor"}, status_code=409)
+     if path == "/bodyIk":
+         source = query.pop("source", "manual")
+         if source == "ai":
+diff --git a/mapping_v2/engine.py b/mapping_v2/engine.py
+index e5c610d..7b59ac8 100644
+--- a/mapping_v2/engine.py
++++ b/mapping_v2/engine.py
+@@ -10,6 +10,7 @@ from dataclasses import asdict
+ import numpy as np
+ 
+ from .contracts import ImuSample, LidarScan, Pose2D, TofSample
++from .exploration import ExplorationConfig, select_frontier_goals
+ from .filters import LidarOutlierFilter
+ from .occupancy import GridConfig, OccupancyGrid, rle_encode
+ from .planner import PlanResult, plan_route
+@@ -65,6 +66,8 @@ class MappingEngine:
+         self.mapping_finished_at: float | None = None
+         self.mapping_archive_id: str | None = None
+         self.mapping_saved_at: str | None = None
++        self.exploration_config = ExplorationConfig()
++        self._exploration = self._idle_exploration()
+ 
+     def ingest_lidar(self, scan: LidarScan) -> bool:
+         with self._lock:
+@@ -292,6 +295,7 @@ class MappingEngine:
+ 
+     def clear_map(self) -> None:
+         with self._lock:
++            self.stop_exploration("Harita temizlendi")
+             self._reset_map_locked()
+             self.mapping_state = "LIVE_PREVIEW"
+             self.mapping_label = ""
+@@ -326,6 +330,7 @@ class MappingEngine:
+ 
+     def start_mapping_session(self, label: str = "Ev Haritası") -> dict:
+         with self._lock:
++            self.stop_exploration("Yeni haritalama oturumu başlatıldı")
+             self._reset_map_locked()
+             self.mapping_state = "MAPPING"
+             self.mapping_label = str(label).strip()[:80] or "Ev Haritası"
+@@ -344,6 +349,7 @@ class MappingEngine:
+                 raise ValueError("aktif haritalama oturumu yok")
+             if self.grid.scan_count < 3 or not np.any(self.grid.observed):
+                 raise ValueError("kaydetmek için yeterli LiDAR taraması yok")
++            self.stop_exploration("Haritalama bitirildi")
+             corrected_poses = self.pose_graph.finalize()
+             if self.pose_graph.optimized and corrected_poses:
+                 # Loop constraints alter historic poses.  Rebuild once from
+@@ -417,6 +423,7 @@ class MappingEngine:
+                 raise ValueError("harita orijini bu robot yapılandırmasıyla uyuşmuyor")
+             if pose.shape != (3,) or not np.all(np.isfinite(pose)) or not np.all(np.isfinite(log_odds)):
+                 raise ValueError("harita sayısal verisi geçersiz")
++            self.stop_exploration("Kayıtlı harita yüklendi")
+             self._reset_map_locked()
+             self.grid.log_odds[:, :] = np.clip(log_odds, self.grid.config.log_min, self.grid.config.log_max)
+             self.grid.observed[:, :] = observed
+@@ -437,6 +444,122 @@ class MappingEngine:
+             self._revision += 1
+             return self._mapping_status_locked()
+ 
++    # ── Supervised frontier exploration (state only; motion is in apex_server) ──
++    @staticmethod
++    def _idle_exploration() -> dict:
++        return {
++            "active": False, "state": "IDLE", "message": "Keşif kapalı",
++            "legs": 0, "started_at": None, "finished_at": None,
++            "current_goal": None, "attempted": [], "candidates": [],
++            "frontier_cells": 0, "clusters": 0,
++        }
++
++    def exploring(self) -> bool:
++        with self._lock:
++            return bool(self._exploration["active"])
++
++    def start_exploration(self, max_path_m: float | None = None) -> dict:
++        with self._lock:
++            if self.mapping_state != "MAPPING":
++                raise ValueError("keşif yalnız aktif haritalama oturumunda başlatılabilir")
++            if self._exploration["active"]:
++                raise ValueError("keşif zaten çalışıyor")
++            if max_path_m is not None:
++                if not math.isfinite(max_path_m) or max_path_m < 0.5:
++                    raise ValueError("keşif rota sınırı geçersiz")
++                cfg = self.exploration_config
++                self.exploration_config = ExplorationConfig(**{**cfg.__dict__, "max_path_m": float(max_path_m)})
++            self._exploration = {
++                **self._idle_exploration(),
++                "active": True, "state": "RUNNING", "message": "Keşif başlatıldı",
++                "started_at": time.time(),
++            }
++            self.goal = None
++            self.plan = None
++            self.approved = False
++            self.decision = "EXPLORATION"
++            self._revision += 1
++            return self._exploration_status_locked()
++
++    def stop_exploration(self, message: str, state: str = "STOPPED") -> dict:
++        """Idempotent: the first stop reason wins, later calls are no-ops."""
++        with self._lock:
++            if self._exploration["active"]:
++                self._exploration.update(
++                    active=False, state=state, message=str(message)[:200],
++                    finished_at=time.time(),
++                )
++                self.goal = None
++                self.plan = None
++                self.approved = False
++                self.decision = "NO_GOAL"
++                self._revision += 1
++            return self._exploration_status_locked()
++
++    def explore_next_goal(self) -> dict:
++        """Select the next frontier goal and plan a known-free route to it."""
++        with self._lock:
++            if not self._exploration["active"]:
++                raise ValueError("keşif çalışmıyor")
++            if self.mapping_state != "MAPPING":
++                raise ValueError("haritalama oturumu aktif değil")
++            cfg = self.exploration_config
++            attempted = [tuple(point) for point in self._exploration["attempted"]]
++            selection = select_frontier_goals(self.grid, (self.pose.x_m, self.pose.y_m), cfg, attempted)
++            self._exploration.update(
++                frontier_cells=selection.frontier_cells, clusters=selection.clusters,
++                candidates=[
++                    {"x_m": c.goal_world[0], "y_m": c.goal_world[1], "cluster_cells": c.cluster_cells,
++                     "path_m": c.path_cost_m}
++                    for c in selection.candidates
++                ],
++            )
++            result = {"status": selection.status, "message": selection.message, "goal": None}
++            for candidate in selection.candidates:
++                plan = plan_route(
++                    self.grid, (self.pose.x_m, self.pose.y_m), candidate.goal_world,
++                    footprint_radius_m=cfg.footprint_radius_m,
++                    allow_unknown=False, unknown_clearance_m=cfg.unknown_clearance_m,
++                )
++                self._exploration["attempted"].append(list(candidate.goal_world))
++                if plan.ok and plan.unknown_ratio == 0.0 and plan.length_m <= cfg.max_path_m:
++                    self.goal = candidate.goal_world
++                    self.plan = plan
++                    self.approved = False
++                    self.decision = "EXPLORATION_GOAL"
++                    self._exploration.update(
++                        current_goal={"x_m": candidate.goal_world[0], "y_m": candidate.goal_world[1],
++                                      "cluster_cells": candidate.cluster_cells, "path_m": plan.length_m},
++                        message=f"Keşif hedefi {len(self._exploration['attempted'])}: "
++                                f"{plan.length_m:.2f} m, sınır {candidate.cluster_cells} hücre",
++                    )
++                    result.update(status="GOAL", goal=dict(self._exploration["current_goal"]),
++                                  route_length_m=plan.length_m)
++                    break
++            else:
++                if selection.status == "GOAL":
++                    result.update(status="NO_REACHABLE",
++                                  message="Aday sınır hedeflerinin hiçbirine bilinen serbest alandan rota yok")
++            del self._exploration["attempted"][:-60]
++            self._revision += 1
++            return result
++
++    def exploration_leg_finished(self, state: str, message: str) -> dict:
++        with self._lock:
++            if self._exploration["active"]:
++                self._exploration["legs"] += 1
++                self._exploration["message"] = f"Bacak {self._exploration['legs']}: {state} · {message}"[:200]
++                self._exploration["current_goal"] = None
++                self._revision += 1
++            return self._exploration_status_locked()
++
++    def _exploration_status_locked(self) -> dict:
++        status = dict(self._exploration)
++        status["attempted"] = [list(p) for p in self._exploration["attempted"][-30:]]
++        status["candidates"] = list(self._exploration["candidates"])
++        status["max_path_m"] = self.exploration_config.max_path_m
++        return status
++
+     def _global_slam_ready_locked(self) -> bool:
+         return bool(self._archived_global_slam or (self.pose_graph.optimized and self.pose_graph.loop_count > 0))
+ 
+@@ -469,7 +592,15 @@ class MappingEngine:
+             return
+         old_signature = self._route_signature(self.plan)
+         was_approved = self.approved
+-        self.plan = plan_route(self.grid, (self.pose.x_m, self.pose.y_m), self.goal)
++        if self._exploration["active"]:
++            cfg = self.exploration_config
++            self.plan = plan_route(
++                self.grid, (self.pose.x_m, self.pose.y_m), self.goal,
++                footprint_radius_m=cfg.footprint_radius_m,
++                allow_unknown=False, unknown_clearance_m=cfg.unknown_clearance_m,
++            )
++        else:
++            self.plan = plan_route(self.grid, (self.pose.x_m, self.pose.y_m), self.goal)
+         same_route = old_signature == self._route_signature(self.plan)
+         self.approved = bool(preserve_approval_if_same and was_approved and same_route)
+         if not self.plan.ok:
+@@ -571,6 +702,7 @@ class MappingEngine:
+                 },
+                 "pose_graph": self._pose_graph_status_locked(),
+                 "mapping_session": self._mapping_status_locked(),
++                "exploration": self._exploration_status_locked(),
+                 "fusion_readiness": {
+                     "navigation_2d": navigation_ready,
+                     "local_slam": self.pose.trusted,
+diff --git a/mapping_v2/planner.py b/mapping_v2/planner.py
+index 438e668..7bb0ef9 100644
+--- a/mapping_v2/planner.py
++++ b/mapping_v2/planner.py
+@@ -8,6 +8,7 @@ from dataclasses import dataclass
+ 
+ import numpy as np
+ 
++from .exploration import dilate
+ from .occupancy import OccupancyGrid, bresenham
+ 
+ 
+@@ -23,21 +24,7 @@ class PlanResult:
+ 
+ 
+ def inflate_obstacles(states: np.ndarray, radius_cells: int) -> np.ndarray:
+-    occupied = np.argwhere(states >= 100)
+-    blocked = np.zeros_like(states, dtype=np.bool_)
+-    h, w = states.shape
+-    offsets = [
+-        (dx, dy)
+-        for dy in range(-radius_cells, radius_cells + 1)
+-        for dx in range(-radius_cells, radius_cells + 1)
+-        if dx * dx + dy * dy <= radius_cells * radius_cells
+-    ]
+-    for gy, gx in occupied:
+-        for dx, dy in offsets:
+-            nx, ny = int(gx + dx), int(gy + dy)
+-            if 0 <= nx < w and 0 <= ny < h:
+-                blocked[ny, nx] = True
+-    return blocked
++    return dilate(states >= 100, radius_cells)
+ 
+ 
+ def _clear_start_footprint(
+@@ -97,7 +84,15 @@ def plan_route(
+     footprint_radius_m: float = 0.38,
+     unknown_cost: float = 3.5,
+     max_expansions: int = 60000,
++    allow_unknown: bool = True,
++    unknown_clearance_m: float = 0.0,
+ ) -> PlanResult:
++    """Plan a footprint-safe route.
++
++    ``allow_unknown=False`` (exploration) treats unknown/uncertain cells,
++    dilated by ``unknown_clearance_m``, as hard obstacles so the route stays
++    entirely inside space the LiDAR has measured as free.
++    """
+     states = grid.states()
+     start, goal = grid.world_to_grid(*start_world), grid.world_to_grid(*goal_world)
+     if not grid.in_bounds(*goal):
+@@ -110,6 +105,11 @@ def plan_route(
+     blocked = inflate_obstacles(planning_states, radius_cells)
+     if blocked[goal[1], goal[0]]:
+         return PlanResult(False, "GOAL_BLOCKED", "Hedef robot ayak izi güvenlik payıyla engel içinde", [], 0.0, 1.0, 0)
++    if not allow_unknown:
++        clearance_cells = max(0, math.ceil(unknown_clearance_m / grid.config.resolution_m))
++        blocked |= dilate(planning_states < 0, clearance_cells)
++        if blocked[goal[1], goal[0]]:
++            return PlanResult(False, "GOAL_UNKNOWN", "Hedef bilinmeyen alana fazla yakın", [], 0.0, 1.0, 0)
+ 
+     neighbours = (
+         (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+diff --git a/navigation_console.html b/navigation_console.html
+index c25b281..5475374 100644
+--- a/navigation_console.html
++++ b/navigation_console.html
+@@ -100,6 +100,20 @@
+                 </div>
+                 <div class="note">Başlat yeni ve temiz bir aktif alt harita açar. Kırmızı ölçümler tekrar doğrulanınca siyah kesin duvara dönüşür. Bitir, haritayı dondurup Pi diskine atomik olarak kaydeder.</div>
+             </section>
++            <section class="card">
++                <h2>OTONOM KEŞİF</h2>
++                <div class="grid2">
++                    <button id="exploreStartBtn" class="primary" onclick="startExploration()" disabled>KEŞFİ BAŞLAT</button>
++                    <button id="exploreStopBtn" class="danger" onclick="stopExploration()">KEŞFİ DURDUR</button>
++                </div>
++                <div class="status-list" style="margin-top:8px">
++                    <div class="row"><span>KEŞİF</span><strong id="exploreState">IDLE</strong></div>
++                    <div class="row"><span>BACAK</span><strong id="exploreLegs">0</strong></div>
++                    <div class="row"><span>SINIR</span><strong id="exploreFrontier">--</strong></div>
++                    <div class="row"><span>HEDEF</span><strong id="exploreGoal">--</strong></div>
++                </div>
++                <div class="note" id="exploreMessage">Yalnız aktif haritalama oturumunda çalışır. Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
++            </section>
+             <section class="card">
+                 <h2>HEDEF & ROTA</h2>
+                 <div class="grid2">
+@@ -228,6 +242,9 @@
+             ctx.strokeStyle='#00e5b0';ctx.lineWidth=3;ctx.shadowColor='#00e5b0';ctx.shadowBlur=8;ctx.beginPath();
+             navState.route.forEach((p,i)=>{const [sx,sy]=worldToScreen(Number(p[0]),Number(p[1]),tr);i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy)});ctx.stroke();ctx.shadowBlur=0;
+         }
++        const ex=navState.exploration||{};
++        (ex.attempted||[]).forEach(p=>{const [ax,ay]=worldToScreen(Number(p[0]),Number(p[1]),tr);ctx.strokeStyle='rgba(150,160,165,.7)';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(ax-4,ay-4);ctx.lineTo(ax+4,ay+4);ctx.moveTo(ax+4,ay-4);ctx.lineTo(ax-4,ay+4);ctx.stroke();});
++        (ex.candidates||[]).forEach(c=>{const [cx,cy]=worldToScreen(Number(c.x_m),Number(c.y_m),tr);ctx.fillStyle='rgba(0,229,176,.85)';ctx.beginPath();ctx.arc(cx,cy,4,0,Math.PI*2);ctx.fill();});
+         if(navState.goal){const [gx,gy]=worldToScreen(navState.goal.x_m,navState.goal.y_m,tr);ctx.save();ctx.translate(gx,gy);ctx.rotate(Math.PI/4);ctx.fillStyle='#ff9d22';ctx.fillRect(-7,-7,14,14);ctx.restore();}
+         const [rx,ry]=worldToScreen(tr.pose.x_m,tr.pose.y_m,tr);ctx.save();ctx.translate(rx,ry);ctx.rotate(-Number(tr.pose.yaw_rad||0));ctx.fillStyle='#e60000';ctx.beginPath();ctx.moveTo(0,-15);ctx.lineTo(-10,10);ctx.lineTo(10,10);ctx.closePath();ctx.fill();
+         ctx.strokeStyle='#ff9d22';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(0,-18);ctx.lineTo(0,-30);ctx.stroke();ctx.restore();
+@@ -354,6 +371,14 @@
+         document.getElementById('mappingArchive').textContent=session.archive_id||'--';
+         document.getElementById('mappingStartBtn').disabled=session.state==='MAPPING';
+         document.getElementById('mappingFinishBtn').disabled=session.state!=='MAPPING';
++        const ex=state.exploration||{};
++        document.getElementById('exploreState').textContent=ex.state||'IDLE';
++        document.getElementById('exploreState').style.color=ex.active?'var(--cyan)':(['ABORTED','BLOCKED','NO_REACHABLE'].includes(ex.state)?'var(--orange)':'');
++        document.getElementById('exploreLegs').textContent=ex.legs||0;
++        document.getElementById('exploreFrontier').textContent=ex.clusters?`${ex.clusters} küme · ${ex.frontier_cells} hücre`:'--';
++        document.getElementById('exploreGoal').textContent=ex.current_goal?`${Number(ex.current_goal.x_m).toFixed(2)} / ${Number(ex.current_goal.y_m).toFixed(2)} m`:'--';
++        if(ex.message)document.getElementById('exploreMessage').textContent=ex.message;
++        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state!=='MAPPING'||!!test.active;
+         const ready=state.fusion_readiness||{};
+         setReady('ready2d',ready.navigation_2d);setReady('readyLocalSlam',ready.local_slam);setReady('readySlam',ready.global_slam);setReady('ready3d',ready.sparse_3d);setReady('readySemantic',ready.camera_semantic);
+         document.getElementById('fusionBlockers').textContent=(ready.blockers||[]).length?`BEKLEYEN: ${(ready.blockers||[]).join(' · ')}`:'TÜM FÜZYON KAPILARI HAZIR';
+@@ -389,6 +414,14 @@
+             setLog('Yeni haritalama oturumu başladı; LiDAR scan matching aktif.','ok');
+         }catch(e){setLog(`Haritalama başlatılamadı: ${e.message}`,'bad')}
+     }
++    async function startExploration(){
++        try{await postJson('/api/navigation/explore',{action:'start'});setLog('Otonom keşif başladı; ilk sınır hedefi seçiliyor.','ok')}
++        catch(e){setLog(`Keşif başlatılamadı: ${e.message}`,'bad')}
++    }
++    async function stopExploration(){
++        try{await postJson('/api/navigation/explore',{action:'stop',reason:'Operatör konsoldan durdurdu'});setLog('Keşif durduruldu; robot durdu.','ok')}
++        catch(e){setLog(`Keşif durdurulamadı: ${e.message}`,'bad')}
++    }
+     async function finishMapping(){
+         try{
+             const d=await postJson('/api/navigation/mapping/finish');
