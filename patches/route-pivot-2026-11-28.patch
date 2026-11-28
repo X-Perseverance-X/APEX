@@ -1,0 +1,91 @@
+diff --git a/apex_server.py b/apex_server.py
+index ee4e97d..8b78c68 100644
+--- a/apex_server.py
++++ b/apex_server.py
+@@ -484,7 +484,16 @@ NAV_ROUTE_MAX_LENGTH_M = float(os.environ.get("APEX_NAV_MAX_LENGTH_M", "4.0"))
+ NAV_ROUTE_MAX_DURATION_S = float(os.environ.get("APEX_NAV_MAX_DURATION_S", "120"))
+ NAV_ROUTE_OBSTACLE_STOP_M = float(os.environ.get("APEX_NAV_OBSTACLE_STOP_M", "0.35"))
+ NAV_ROUTE_WAYPOINT_TOLERANCE_M = 0.10
+-NAV_ROUTE_GOAL_TOLERANCE_M = 0.12
++# How close the robot must get to the selected goal (arrival radius).
++NAV_ROUTE_GOAL_TOLERANCE_M = float(os.environ.get("APEX_NAV_GOAL_TOLERANCE_M", "0.10"))
++# Turn in place when the waypoint is far off the nose (incl. behind) instead
++# of a wide arc or reversing; resume walking once roughly aligned.
++NAV_ROUTE_PIVOT_START_DEG = float(os.environ.get("APEX_NAV_PIVOT_START_DEG", "30"))
++NAV_ROUTE_PIVOT_STOP_DEG = float(os.environ.get("APEX_NAV_PIVOT_STOP_DEG", "10"))
++NAV_ROUTE_PIVOT_JOY_R = float(os.environ.get("APEX_NAV_PIVOT_JOY_R", "0.35"))
++# A pivot that makes the heading error this much worse means the turn sign
++# is wrong (or the pose is): stop rather than spin.
++NAV_ROUTE_PIVOT_DIVERGE_DEG = 35.0
+ NAV_ROUTE_MIN_SCAN_POINTS = 35
+ NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
+ # Routes keep the operator's proven stride/lift (read from the spine) and only
+@@ -2057,6 +2066,17 @@ def _navigation_arc_command(
+     return 0.0, forward, right_turn
+ 
+ 
++def _navigation_heading_error(position: list[float], target: list[float], yaw_rad: float) -> float:
++    """Signed angle (rad) from the body +X axis to the target; + is left/CCW."""
++    heading = math.atan2(float(target[1]) - float(position[1]), float(target[0]) - float(position[0])) - yaw_rad
++    return (heading + math.pi) % (2 * math.pi) - math.pi
++
++
++def _navigation_pivot_command(heading_error: float) -> tuple[float, float, float]:
++    """Pure in-place turn. Firmware +r turns right, so a left target gets -r."""
++    return 0.0, 0.0, -math.copysign(abs(NAV_ROUTE_PIVOT_JOY_R), heading_error)
++
++
+ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[list[float], int, float]:
+     if len(route) < 2:
+         raise RuntimeError("Canlı rota waypoint üretmiyor")
+@@ -2181,6 +2201,8 @@ async def _navigation_follow_route(
+     tracking_streak = 3
+     best_goal_distance = initial_goal_distance
+     last_progress_at = started
++    pivoting = False
++    pivot_best_error = math.inf
+     while True:
+         if time.monotonic() >= deadline:
+             raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
+@@ -2226,11 +2248,26 @@ async def _navigation_follow_route(
+         elif time.monotonic() - last_progress_at >= NAV_ROUTE_PROGRESS_TIMEOUT_S:
+             raise RuntimeError("LiDAR-SLAM hedefe ilerleme doğrulamadı; rota güvenli durduruldu")
+         target, target_index, target_distance = _navigation_next_waypoint(active_route, pose)
+-        # Slow down near a waypoint but never below full foot lift.
+-        magnitude = max(NAV_ROUTE_MIN_JOY_MAG, NAV_ROUTE_JOY_MAG * min(1.0, target_distance / 0.40))
+-        joy_x, joy_y, joy_r = _navigation_arc_command(
+-            [px, py], target, float(pose.get("yaw_rad") or 0.0), magnitude,
+-        )
++        yaw = float(pose.get("yaw_rad") or 0.0)
++        heading_error = _navigation_heading_error([px, py], target, yaw)
++        error_deg = abs(math.degrees(heading_error))
++        if not pivoting and error_deg > NAV_ROUTE_PIVOT_START_DEG:
++            pivoting, pivot_best_error = True, error_deg
++            last_progress_at = time.monotonic()
++        elif pivoting and error_deg < NAV_ROUTE_PIVOT_STOP_DEG:
++            pivoting = False
++            last_progress_at = time.monotonic()
++        if pivoting:
++            if error_deg > pivot_best_error + NAV_ROUTE_PIVOT_DIVERGE_DEG:
++                raise RuntimeError("Yerinde dönüş hedeften uzaklaştırıyor (dönüş yönü/poz tutarsız); güvenli durduruldu")
++            if error_deg < pivot_best_error - 5.0:
++                pivot_best_error = error_deg
++                last_progress_at = time.monotonic()  # turning counts as progress
++            joy_x, joy_y, joy_r = _navigation_pivot_command(heading_error)
++        else:
++            # Slow down near a waypoint but never below full foot lift.
++            magnitude = max(NAV_ROUTE_MIN_JOY_MAG, NAV_ROUTE_JOY_MAG * min(1.0, target_distance / 0.40))
++            joy_x, joy_y, joy_r = _navigation_arc_command([px, py], target, yaw, magnitude)
+         with _lidar_lock:
+             points = list(_lidar_points)
+             scan_fresh = _lidar_online and time.monotonic() - _lidar_last_scan_ts < 0.8
+@@ -2243,7 +2280,8 @@ async def _navigation_follow_route(
+         heartbeat.set(joy_x, joy_y, joy_r)
+         progress = max(0.0, min(1.0, 1.0 - goal_distance / initial_goal_distance))
+         _navigation_platform_status.update(
+-            message=f"LiDAR-SLAM rota takibi · {target_index}/{len(active_route)-1} · %{progress*100:.0f}",
++            message=(f"{'Yerinde dönüş' if pivoting else 'LiDAR-SLAM rota takibi'} · "
++                     f"{target_index}/{len(active_route)-1} · %{progress*100:.0f} · sapma {error_deg:.0f}°"),
+             joy_x=round(joy_x, 3), joy_y=round(joy_y, 3), joy_r=round(joy_r, 3),
+             waypoint=target_index, waypoint_count=len(active_route) - 1, progress=round(progress, 3),
+             elapsed_s=round(time.monotonic() - started, 1), pose_yaw_deg=round(math.degrees(float(pose.get("yaw_rad") or 0.0)), 1),

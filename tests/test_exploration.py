@@ -511,6 +511,18 @@ class ExplorationApiTests(unittest.IsolatedAsyncioTestCase):
         zeros_mid = [q for t, q in joys if all(float(q[k]) == 0.0 for k in "xyr")]
         self.assertGreaterEqual(len(zeros_mid), 5)
 
+    def test_pivot_turns_toward_target_and_arrival_radius_is_10cm(self):
+        left = server._navigation_heading_error([0, 0], [0.0, 1.0], 0.0)
+        self.assertAlmostEqual(math.degrees(left), 90.0)
+        x, y, r = server._navigation_pivot_command(left)
+        self.assertEqual((x, y), (0.0, 0.0))
+        self.assertLess(r, 0.0, "sol hedef için firmware -r (sola) dönmeli")
+        self.assertGreater(server._navigation_pivot_command(-left)[2], 0.0)
+        behind = server._navigation_heading_error([0, 0], [-1.0, 0.0], 0.0)
+        self.assertGreater(abs(math.degrees(behind)), server.NAV_ROUTE_PIVOT_START_DEG)
+        self.assertGreater(server.NAV_ROUTE_PIVOT_JOY_R, 0.05)  # firmware pure-turn threshold
+        self.assertAlmostEqual(server.NAV_ROUTE_GOAL_TOLERANCE_M, 0.10)
+
     def test_battery_gate_is_2s_and_ignores_unconnected_input(self):
         ok = dict(GOOD_TELEMETRY)
         self.assertIsNone(server._navigation_telemetry_error(ok))
