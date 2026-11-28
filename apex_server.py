@@ -1999,6 +1999,16 @@ async def _navigation_snapshot() -> dict:
     return await asyncio.to_thread(_mapping_engine.snapshot, False)
 
 
+async def _navigation_spine_state_note() -> str:
+    """Why the spine refused motion, for the operator (best effort, read-only)."""
+    try:
+        t = await _navigation_read_telemetry()
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return ""
+    return (f" · omurilik={t.get('spineState')} çıkış={'açık' if t.get('outputsArmed') else 'KAPALI'}"
+            f" failsafe={'VAR' if t.get('failsafe') else 'yok'} pil={float(t.get('batR') or 0):.2f} V")
+
+
 def _navigation_require_ok(response: httpx.Response, message: str) -> None:
     if response.status_code < 400:
         return
@@ -2219,7 +2229,7 @@ async def _navigation_follow_route(
         if time.monotonic() >= deadline:
             raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
         if heartbeat.error:
-            raise RuntimeError(heartbeat.error)
+            raise RuntimeError(heartbeat.error + await _navigation_spine_state_note())
         live = await _navigation_snapshot()
         pose = live.get("pose") or {}
         local_slam = live.get("local_slam") or {}
@@ -2426,8 +2436,10 @@ async def _begin_navigation_execution(exploration: bool = False) -> dict:
     if current.get("goal") != snapshot.get("goal"):
         raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
     if current.get("route") != route:
-        if current.get("approval_mode") != "auto" and not exploration:
-            raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
+        # The operator approved the goal; while the pose locked, new scans
+        # only refined the safe path to that same goal. Re-asking for approval
+        # here made roughly every other press fail with HTTP 409.
+        log.info("[NAV-ROUTE] Onay sırasında harita rotayı güncelledi; aynı hedefe güncel güvenli rota kullanılıyor")
         route = current.get("route") or []
     if not current.get("route_ok") or len(route) < 2:
         raise ValueError("Güncel haritada yürütülebilir rota kalmadı")
@@ -2593,6 +2605,7 @@ async def navigation_explore(request: Request):
     try:
         status = _mapping_engine.start_exploration(NAV_EXPLORE_MAX_PATH_M)
     except ValueError as exc:
+        log.warning(f"[NAV-EXPLORE] Başlatma reddedildi: {exc}")
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
     try:
         telemetry = await _navigation_read_telemetry()
@@ -2600,6 +2613,7 @@ async def navigation_explore(request: Request):
     except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
         safety_error = str(exc) or "Omurilik telemetrisi okunamadı"
     if safety_error:
+        log.warning(f"[NAV-EXPLORE] Ön kontrol reddetti: {safety_error}")
         status = _mapping_engine.stop_exploration(f"Ön kontrol: {safety_error}", "BLOCKED")
         return JSONResponse({"ok": False, "error": safety_error, "exploration": status}, status_code=409)
     _navigation_platform_status.clear()
@@ -2662,6 +2676,7 @@ async def navigation_approve():
     try:
         return JSONResponse({"ok": True, **await _begin_navigation_execution()})
     except ValueError as exc:
+        log.warning(f"[NAV-ROUTE] Onay reddedildi: {exc}")
         if not _navigation_platform_status.get("active"):
             _navigation_platform_status.update(state="BLOCKED", active=False, message=str(exc))
         return JSONResponse({"ok": False, "error": str(exc), "execution_locked": True}, status_code=409)
