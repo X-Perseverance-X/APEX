@@ -112,7 +112,7 @@
                     <div class="row"><span>SINIR</span><strong id="exploreFrontier">--</strong></div>
                     <div class="row"><span>HEDEF</span><strong id="exploreGoal">--</strong></div>
                 </div>
-                <div class="note" id="exploreMessage">Yalnız aktif haritalama oturumunda çalışır. Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
+                <div class="note" id="exploreMessage">Haritalama oturumu yoksa KEŞFİ BAŞLAT onu da açar (LiDAR döner, ~10 sn sonra yürür). Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
             </section>
             <section class="card">
                 <h2>HEDEF & ROTA</h2>
@@ -378,7 +378,7 @@
         document.getElementById('exploreFrontier').textContent=ex.clusters?`${ex.clusters} küme · ${ex.frontier_cells} hücre`:'--';
         document.getElementById('exploreGoal').textContent=ex.current_goal?`${Number(ex.current_goal.x_m).toFixed(2)} / ${Number(ex.current_goal.y_m).toFixed(2)} m`:'--';
         if(ex.message)document.getElementById('exploreMessage').textContent=ex.message;
-        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state!=='MAPPING'||!!test.active;
+        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state==='FROZEN'||!!test.active;
         const ready=state.fusion_readiness||{};
         setReady('ready2d',ready.navigation_2d);setReady('readyLocalSlam',ready.local_slam);setReady('readySlam',ready.global_slam);setReady('ready3d',ready.sparse_3d);setReady('readySemantic',ready.camera_semantic);
         document.getElementById('fusionBlockers').textContent=(ready.blockers||[]).length?`BEKLEYEN: ${(ready.blockers||[]).join(' · ')}`:'TÜM FÜZYON KAPILARI HAZIR';
@@ -415,7 +415,7 @@
         }catch(e){setLog(`Haritalama başlatılamadı: ${e.message}`,'bad')}
     }
     async function startExploration(){
-        try{await postJson('/api/navigation/explore',{action:'start'});setLog('Otonom keşif başladı; ilk sınır hedefi seçiliyor.','ok')}
+        try{const name=document.getElementById('mapName').value.trim()||'Ev Haritası';await postJson('/api/navigation/explore',{action:'start',name});setLog('Otonom keşif başladı; LiDAR pozu kilitlenince ilk sınır hedefine yürüyecek.','ok')}
         catch(e){setLog(`Keşif başlatılamadı: ${e.message}`,'bad')}
     }
     async function stopExploration(){

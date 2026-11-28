@@ -606,9 +606,14 @@ class MappingV2Tests(unittest.TestCase):
             server._navigation_next_waypoint([[0.0, 0.0]], {"x_m": 0.0, "y_m": 0.0})
 
     def test_route_profile_uses_longer_slower_cycle(self):
-        self.assertEqual(server.NAV_ROUTE_GAIT_LEN_MM, 32)
-        self.assertEqual(server.NAV_ROUTE_GAIT_LIFT_MM, 12)
+        # v57.38: stride scales with joy/0.25 and lift with joy/0.18, so the
+        # route must command at least full-lift magnitude with the operator's
+        # own stride/lift, and a cycle no faster than 1800 ms.
         self.assertGreater(server.NAV_ROUTE_GAIT_CYCLE_MS, 1000)
+        self.assertGreaterEqual(server.NAV_ROUTE_MIN_JOY_MAG, 0.18)
+        self.assertLessEqual(server.NAV_ROUTE_JOY_MAG, 0.25)
+        _, forward, turn = server._navigation_arc_command([0, 0], [1.0, 0.0], 0.0, server.NAV_ROUTE_MIN_JOY_MAG)
+        self.assertGreaterEqual(math.hypot(forward, turn), 0.18 - 1e-9)
 
 
 

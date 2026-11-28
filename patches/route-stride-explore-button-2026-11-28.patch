@@ -1,0 +1,146 @@
+diff --git a/apex_server.py b/apex_server.py
+index edebd70..ee4e97d 100644
+--- a/apex_server.py
++++ b/apex_server.py
+@@ -474,7 +474,11 @@ NAV_ROUTE_COMMAND_HZ = 10.0
+ # the firmware's 750 ms motion deadman.
+ NAV_ROUTE_COMMAND_STALE_S = 0.35
+ NAV_PLATFORM_TEST_REQUEST_BUDGET_S = 0.30
+-NAV_ROUTE_JOY_MAG = 0.16
++# Firmware v57.38 scales stride by joy/0.25 (GAIT_FULL_STRIDE_INPUT) and foot
++# lift by joy/0.18 (GAIT_FULL_LIFT_INPUT). The old 0.16 cap gave 5-20 mm
++# shuffles with a few mm of lift: the robot stepped in place.
++NAV_ROUTE_JOY_MAG = 0.25
++NAV_ROUTE_MIN_JOY_MAG = 0.18
+ NAV_ROUTE_FULL_SPEED_MPS = float(os.environ.get("APEX_NAV_FULL_SPEED_MPS", "0.18"))
+ NAV_ROUTE_MAX_LENGTH_M = float(os.environ.get("APEX_NAV_MAX_LENGTH_M", "4.0"))
+ NAV_ROUTE_MAX_DURATION_S = float(os.environ.get("APEX_NAV_MAX_DURATION_S", "120"))
+@@ -483,9 +487,9 @@ NAV_ROUTE_WAYPOINT_TOLERANCE_M = 0.10
+ NAV_ROUTE_GOAL_TOLERANCE_M = 0.12
+ NAV_ROUTE_MIN_SCAN_POINTS = 35
+ NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
+-NAV_ROUTE_GAIT_LEN_MM = 32
+-NAV_ROUTE_GAIT_LIFT_MM = 12
+-NAV_ROUTE_GAIT_CYCLE_MS = 1800  # duration, so larger is slower
++# Routes keep the operator's proven stride/lift (read from the spine) and only
++# enforce a cycle at least this slow (firmware `spd` is a duration in ms).
++NAV_ROUTE_GAIT_CYCLE_MS = 1800
+ # Single 2S pack on GPIO1 (batR); GPIO2 (batL) is optional/unconnected.
+ NAV_PLATFORM_TEST_MIN_BATTERY_V = float(os.environ.get("APEX_NAV_MIN_BATTERY_V", "6.8"))
+ # Supervised frontier exploration: chains short known-free routes. Every leg
+@@ -494,6 +498,7 @@ NAV_EXPLORE_MAX_LEGS = int(os.environ.get("APEX_NAV_EXPLORE_MAX_LEGS", "25"))
+ NAV_EXPLORE_MAX_DURATION_S = float(os.environ.get("APEX_NAV_EXPLORE_MAX_DURATION_S", "1200"))
+ NAV_EXPLORE_SETTLE_S = float(os.environ.get("APEX_NAV_EXPLORE_SETTLE_S", "2.0"))
+ NAV_EXPLORE_READY_TIMEOUT_S = 4.0
++NAV_EXPLORE_FIRST_READY_TIMEOUT_S = 15.0
+ # A leg must fit both the route length limit and the executor's time budget.
+ NAV_EXPLORE_MAX_PATH_M = min(
+     float(os.environ.get("APEX_NAV_EXPLORE_MAX_PATH_M", "3.1")),
+@@ -2045,7 +2050,8 @@ def _navigation_arc_command(
+         forward_sign = -1.0
+         heading = (heading - math.copysign(math.pi, heading) + math.pi) % (2 * math.pi) - math.pi
+     amplitude = max(0.0, min(float(magnitude), NAV_ROUTE_JOY_MAG))
+-    forward = forward_sign * amplitude * max(0.45, math.cos(heading))
++    # Keep enough translation that the gait lifts its feet while correcting.
++    forward = forward_sign * amplitude * max(0.70, math.cos(heading))
+     right_turn = -heading * amplitude * 0.7
+     right_turn = max(-abs(forward) * 0.8, min(abs(forward) * 0.8, right_turn))
+     return 0.0, forward, right_turn
+@@ -2111,8 +2117,9 @@ async def _run_navigation_platform_test(
+                 motion_client, "/params",
+                 # Firmware `spd` is cycle duration in milliseconds: 1800 is
+                 # deliberately slower than the old 1000 ms route profile.
+-                {"z": str(previous_params["z"]), "len": str(NAV_ROUTE_GAIT_LEN_MM),
+-                 "lift": str(NAV_ROUTE_GAIT_LIFT_MM), "spd": str(NAV_ROUTE_GAIT_CYCLE_MS)},
++                {"z": str(previous_params["z"]), "len": str(previous_params["len"]),
++                 "lift": str(previous_params["lift"]),
++                 "spd": str(max(float(previous_params["spd"]), NAV_ROUTE_GAIT_CYCLE_MS))},
+                 timeout=1.0,
+             )
+             _navigation_require_ok(params, "Yavaş yürüyüş profili uygulanamadı")
+@@ -2219,9 +2226,10 @@ async def _navigation_follow_route(
+         elif time.monotonic() - last_progress_at >= NAV_ROUTE_PROGRESS_TIMEOUT_S:
+             raise RuntimeError("LiDAR-SLAM hedefe ilerleme doğrulamadı; rota güvenli durduruldu")
+         target, target_index, target_distance = _navigation_next_waypoint(active_route, pose)
+-        speed_scale = max(0.50, min(1.0, target_distance / 0.40))
++        # Slow down near a waypoint but never below full foot lift.
++        magnitude = max(NAV_ROUTE_MIN_JOY_MAG, NAV_ROUTE_JOY_MAG * min(1.0, target_distance / 0.40))
+         joy_x, joy_y, joy_r = _navigation_arc_command(
+-            [px, py], target, float(pose.get("yaw_rad") or 0.0), NAV_ROUTE_JOY_MAG * speed_scale,
++            [px, py], target, float(pose.get("yaw_rad") or 0.0), magnitude,
+         )
+         with _lidar_lock:
+             points = list(_lidar_points)
+@@ -2408,9 +2416,9 @@ async def _stop_navigation_exploration(reason: str, state: str = "STOPPED") -> b
+     return True
+ 
+ 
+-async def _navigation_exploration_wait_ready() -> None:
++async def _navigation_exploration_wait_ready(timeout_s: float | None = None) -> None:
+     """Require a live mapping session, fresh LiDAR and a tracked pose."""
+-    deadline = time.monotonic() + NAV_EXPLORE_READY_TIMEOUT_S
++    deadline = time.monotonic() + (timeout_s or NAV_EXPLORE_READY_TIMEOUT_S)
+     while True:
+         live = await _navigation_snapshot()
+         if (live.get("mapping_session") or {}).get("state") != "MAPPING":
+@@ -2447,7 +2455,9 @@ async def _run_navigation_exploration() -> None:
+                 _mapping_engine.stop_exploration(
+                     f"{NAV_EXPLORE_MAX_DURATION_S/60:.0f} dakika keşif süresi doldu; harita korunuyor", "LIMIT")
+                 return
+-            await _navigation_exploration_wait_ready()
++            # The first leg may follow a just-opened session: give the LiDAR
++            # motor and scan matcher time to reach a tracked pose.
++            await _navigation_exploration_wait_ready(None if status.get("legs") else NAV_EXPLORE_FIRST_READY_TIMEOUT_S)
+             selection = await asyncio.to_thread(_mapping_engine.explore_next_goal)
+             if selection["status"] != "GOAL":
+                 final_state = "COMPLETE" if selection["status"] == "COMPLETE" else "NO_REACHABLE"
+@@ -2511,6 +2521,18 @@ async def navigation_explore(request: Request):
+     if _lidar_nav_enabled or _ai_tracking_enabled:
+         return JSONResponse({"ok": False, "error": "LiDAR yürüyüşü/AI takip açıkken keşif başlatılamaz"},
+                             status_code=409)
++    session = (_mapping_engine.snapshot(include_grid=False).get("mapping_session") or {}).get("state")
++    if session == "FROZEN":
++        return JSONResponse({"ok": False, "error": "Kayıtlı harita yüklü; keşif yeni bir haritalama oturumunda çalışır"},
++                            status_code=409)
++    if session != "MAPPING":
++        # One button: open a fresh mapping session (LiDAR motor on) first.
++        async with _mapping_archive_lock:
++            motor = await _set_lidar_motor(True)
++            if not motor.get("applied"):
++                return JSONResponse({"ok": False, "error": motor.get("error") or "LiDAR taraması başlatılamadı"},
++                                    status_code=409)
++            _mapping_engine.start_mapping_session(str(payload.get("name") or "Ev Haritası"))
+     try:
+         status = _mapping_engine.start_exploration(NAV_EXPLORE_MAX_PATH_M)
+     except ValueError as exc:
+diff --git a/navigation_console.html b/navigation_console.html
+index 5475374..5f4f17f 100644
+--- a/navigation_console.html
++++ b/navigation_console.html
+@@ -112,7 +112,7 @@
+                     <div class="row"><span>SINIR</span><strong id="exploreFrontier">--</strong></div>
+                     <div class="row"><span>HEDEF</span><strong id="exploreGoal">--</strong></div>
+                 </div>
+-                <div class="note" id="exploreMessage">Yalnız aktif haritalama oturumunda çalışır. Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
++                <div class="note" id="exploreMessage">Haritalama oturumu yoksa KEŞFİ BAŞLAT onu da açar (LiDAR döner, ~10 sn sonra yürür). Rota yalnız ölçülmüş serbest hücrelerden geçer. LiDAR/poz bayatlarsa, engel çıkarsa, ESP failsafe olursa veya operatör herhangi bir hareket komutu verirse durur. PS3'te L1 basmak keşfi keser.</div>
+             </section>
+             <section class="card">
+                 <h2>HEDEF & ROTA</h2>
+@@ -378,7 +378,7 @@
+         document.getElementById('exploreFrontier').textContent=ex.clusters?`${ex.clusters} küme · ${ex.frontier_cells} hücre`:'--';
+         document.getElementById('exploreGoal').textContent=ex.current_goal?`${Number(ex.current_goal.x_m).toFixed(2)} / ${Number(ex.current_goal.y_m).toFixed(2)} m`:'--';
+         if(ex.message)document.getElementById('exploreMessage').textContent=ex.message;
+-        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state!=='MAPPING'||!!test.active;
++        document.getElementById('exploreStartBtn').disabled=!!ex.active||session.state==='FROZEN'||!!test.active;
+         const ready=state.fusion_readiness||{};
+         setReady('ready2d',ready.navigation_2d);setReady('readyLocalSlam',ready.local_slam);setReady('readySlam',ready.global_slam);setReady('ready3d',ready.sparse_3d);setReady('readySemantic',ready.camera_semantic);
+         document.getElementById('fusionBlockers').textContent=(ready.blockers||[]).length?`BEKLEYEN: ${(ready.blockers||[]).join(' · ')}`:'TÜM FÜZYON KAPILARI HAZIR';
+@@ -415,7 +415,7 @@
+         }catch(e){setLog(`Haritalama başlatılamadı: ${e.message}`,'bad')}
+     }
+     async function startExploration(){
+-        try{await postJson('/api/navigation/explore',{action:'start'});setLog('Otonom keşif başladı; ilk sınır hedefi seçiliyor.','ok')}
++        try{const name=document.getElementById('mapName').value.trim()||'Ev Haritası';await postJson('/api/navigation/explore',{action:'start',name});setLog('Otonom keşif başladı; LiDAR pozu kilitlenince ilk sınır hedefine yürüyecek.','ok')}
+         catch(e){setLog(`Keşif başlatılamadı: ${e.message}`,'bad')}
+     }
+     async function stopExploration(){

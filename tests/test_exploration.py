@@ -339,10 +339,28 @@ class ExplorationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(server._navigation_exploring())
 
-    async def test_start_requires_mapping_session(self):
+    async def test_start_opens_mapping_session_and_refuses_frozen_map(self):
+        async def idle_loop():
+            await asyncio.sleep(3600)
+        with patch.object(server, "_set_lidar_motor", AsyncMock(return_value={"applied": True})) as motor, \
+                patch.object(server, "_run_navigation_exploration", idle_loop):
+            response = await self.client.post("/api/navigation/explore", json={"action": "start"})
+        self.assertEqual(response.status_code, 200, response.text)
+        motor.assert_awaited_once_with(True)
+        self.assertEqual(self.engine.mapping_state, "MAPPING")
+        self.assertTrue(server._navigation_exploring())
+        await server._stop_navigation_exploration("test")
+        self.engine.mapping_state = "FROZEN"
         response = await self.client.post("/api/navigation/explore", json={"action": "start"})
         self.assertEqual(response.status_code, 409)
         self.assertFalse(server._navigation_exploring())
+
+    async def test_start_fails_closed_when_lidar_motor_does_not_start(self):
+        with patch.object(server, "_set_lidar_motor", AsyncMock(return_value={"applied": False, "error": "x"})):
+            response = await self.client.post("/api/navigation/explore", json={"action": "start"})
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(server._navigation_exploring())
+        self.assertEqual(self.engine.mapping_state, "LIVE_PREVIEW")
 
     async def test_start_blocked_by_esp_failsafe_without_recovery(self):
         self.engine.start_mapping_session("t")
