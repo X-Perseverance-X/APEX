@@ -1,0 +1,92 @@
+diff --git a/apex_server.py b/apex_server.py
+index 8b78c68..24dcda0 100644
+--- a/apex_server.py
++++ b/apex_server.py
+@@ -491,9 +491,14 @@ NAV_ROUTE_GOAL_TOLERANCE_M = float(os.environ.get("APEX_NAV_GOAL_TOLERANCE_M", "
+ NAV_ROUTE_PIVOT_START_DEG = float(os.environ.get("APEX_NAV_PIVOT_START_DEG", "30"))
+ NAV_ROUTE_PIVOT_STOP_DEG = float(os.environ.get("APEX_NAV_PIVOT_STOP_DEG", "10"))
+ NAV_ROUTE_PIVOT_JOY_R = float(os.environ.get("APEX_NAV_PIVOT_JOY_R", "0.35"))
+-# A pivot that makes the heading error this much worse means the turn sign
+-# is wrong (or the pose is): stop rather than spin.
+-NAV_ROUTE_PIVOT_DIVERGE_DEG = 35.0
++# RPLIDAR reports angles clockwise while mapping_v2 treats them as CCW, so
++# the map frame is mirrored about +X (verified live 2026-11-28: the robot
++# turned away from a goal behind it). In that frame a positive heading error
++# needs a firmware RIGHT turn (+r). -1 encodes this; +1 is the unmirrored case.
++NAV_ROUTE_TURN_SIGN = -1.0 if os.environ.get("APEX_NAV_TURN_SIGN", "-1").strip().startswith("-") else 1.0
++# Measured turn (LiDAR-SLAM yaw) opposite to the commanded direction by more
++# than this means the sign or the pose is wrong: stop instead of spinning.
++NAV_ROUTE_PIVOT_WRONG_WAY_DEG = 20.0
+ NAV_ROUTE_MIN_SCAN_POINTS = 35
+ NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
+ # Routes keep the operator's proven stride/lift (read from the spine) and only
+@@ -2061,7 +2066,7 @@ def _navigation_arc_command(
+     amplitude = max(0.0, min(float(magnitude), NAV_ROUTE_JOY_MAG))
+     # Keep enough translation that the gait lifts its feet while correcting.
+     forward = forward_sign * amplitude * max(0.70, math.cos(heading))
+-    right_turn = -heading * amplitude * 0.7
++    right_turn = NAV_ROUTE_TURN_SIGN * -heading * amplitude * 0.7
+     right_turn = max(-abs(forward) * 0.8, min(abs(forward) * 0.8, right_turn))
+     return 0.0, forward, right_turn
+ 
+@@ -2072,9 +2077,13 @@ def _navigation_heading_error(position: list[float], target: list[float], yaw_ra
+     return (heading + math.pi) % (2 * math.pi) - math.pi
+ 
+ 
+-def _navigation_pivot_command(heading_error: float) -> tuple[float, float, float]:
+-    """Pure in-place turn. Firmware +r turns right, so a left target gets -r."""
+-    return 0.0, 0.0, -math.copysign(abs(NAV_ROUTE_PIVOT_JOY_R), heading_error)
++def _navigation_pivot_command(direction: float) -> tuple[float, float, float]:
++    """Pure in-place turn that increases map yaw when ``direction`` > 0.
++
++    Firmware +r turns right (CW). In an unmirrored CCW map that lowers yaw,
++    so r = -direction; NAV_ROUTE_TURN_SIGN flips it for the mirrored map.
++    """
++    return 0.0, 0.0, NAV_ROUTE_TURN_SIGN * -math.copysign(abs(NAV_ROUTE_PIVOT_JOY_R), direction)
+ 
+ 
+ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[list[float], int, float]:
+@@ -2202,7 +2211,10 @@ async def _navigation_follow_route(
+     best_goal_distance = initial_goal_distance
+     last_progress_at = started
+     pivoting = False
+-    pivot_best_error = math.inf
++    pivot_direction = 0.0
++    pivot_last_yaw = 0.0
++    pivot_turned = 0.0
++    pivot_best_turned = 0.0
+     while True:
+         if time.monotonic() >= deadline:
+             raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
+@@ -2252,18 +2264,25 @@ async def _navigation_follow_route(
+         heading_error = _navigation_heading_error([px, py], target, yaw)
+         error_deg = abs(math.degrees(heading_error))
+         if not pivoting and error_deg > NAV_ROUTE_PIVOT_START_DEG:
+-            pivoting, pivot_best_error = True, error_deg
++            # Commit to one direction for the whole pivot: near 180 deg the
++            # error sign flips every scan and would otherwise dither in place.
++            pivoting, pivot_direction = True, (1.0 if heading_error >= 0 else -1.0)
++            pivot_last_yaw, pivot_turned, pivot_best_turned = yaw, 0.0, 0.0
+             last_progress_at = time.monotonic()
+         elif pivoting and error_deg < NAV_ROUTE_PIVOT_STOP_DEG:
+             pivoting = False
+             last_progress_at = time.monotonic()
+         if pivoting:
+-            if error_deg > pivot_best_error + NAV_ROUTE_PIVOT_DIVERGE_DEG:
+-                raise RuntimeError("Yerinde dönüş hedeften uzaklaştırıyor (dönüş yönü/poz tutarsız); güvenli durduruldu")
+-            if error_deg < pivot_best_error - 5.0:
+-                pivot_best_error = error_deg
++            step = (yaw - pivot_last_yaw + math.pi) % (2 * math.pi) - math.pi
++            pivot_last_yaw = yaw
++            pivot_turned += step * pivot_direction  # + = toward the goal
++            if pivot_turned < -math.radians(NAV_ROUTE_PIVOT_WRONG_WAY_DEG):
++                raise RuntimeError(
++                    f"Robot ters yöne döndü ({math.degrees(pivot_turned):.0f}°); dönüş işareti/poz tutarsız, durduruldu")
++            if pivot_turned > pivot_best_turned + math.radians(5.0):
++                pivot_best_turned = pivot_turned
+                 last_progress_at = time.monotonic()  # turning counts as progress
+-            joy_x, joy_y, joy_r = _navigation_pivot_command(heading_error)
++            joy_x, joy_y, joy_r = _navigation_pivot_command(pivot_direction)
+         else:
+             # Slow down near a waypoint but never below full foot lift.
+             magnitude = max(NAV_ROUTE_MIN_JOY_MAG, NAV_ROUTE_JOY_MAG * min(1.0, target_distance / 0.40))

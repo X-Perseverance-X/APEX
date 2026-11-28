@@ -580,10 +580,12 @@ class MappingV2Tests(unittest.TestCase):
             [0.0, 0.0], [1.0, -0.7], 0.0, 0.16,
         )
         self.assertGreater(forward, 0.0)
-        self.assertGreater(turn, 0.0)  # target on robot's right
-        self.assertLess(turn, 0.8 * forward + 1e-6)
-        inner = forward - turn
-        outer = forward + turn
+        # Map -y is the robot's right in a CCW frame; the live map is mirrored
+        # (RPLIDAR CW angles, NAV_ROUTE_TURN_SIGN=-1), so the firmware turn flips.
+        self.assertGreater(turn * server.NAV_ROUTE_TURN_SIGN, 0.0)
+        self.assertLess(abs(turn), 0.8 * forward + 1e-6)
+        inner = forward - abs(turn)
+        outer = forward + abs(turn)
         self.assertGreater(inner, 0.0)
         self.assertGreater(outer, inner)
 

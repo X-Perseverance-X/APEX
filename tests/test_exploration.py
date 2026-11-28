@@ -511,17 +511,54 @@ class ExplorationApiTests(unittest.IsolatedAsyncioTestCase):
         zeros_mid = [q for t, q in joys if all(float(q[k]) == 0.0 for k in "xyr")]
         self.assertGreaterEqual(len(zeros_mid), 5)
 
-    def test_pivot_turns_toward_target_and_arrival_radius_is_10cm(self):
+    def test_pivot_sign_matches_mirrored_lidar_frame_and_arrival_radius(self):
         left = server._navigation_heading_error([0, 0], [0.0, 1.0], 0.0)
         self.assertAlmostEqual(math.degrees(left), 90.0)
-        x, y, r = server._navigation_pivot_command(left)
+        self.assertEqual(server.NAV_ROUTE_TURN_SIGN, -1.0)
+        # Map is mirrored (RPLIDAR CW angles): +yaw in the map is a real RIGHT
+        # turn, i.e. firmware +r. Live 2026-11-28 the opposite sign turned away.
+        x, y, r = server._navigation_pivot_command(+1.0)
         self.assertEqual((x, y), (0.0, 0.0))
-        self.assertLess(r, 0.0, "sol hedef için firmware -r (sola) dönmeli")
-        self.assertGreater(server._navigation_pivot_command(-left)[2], 0.0)
-        behind = server._navigation_heading_error([0, 0], [-1.0, 0.0], 0.0)
-        self.assertGreater(abs(math.degrees(behind)), server.NAV_ROUTE_PIVOT_START_DEG)
-        self.assertGreater(server.NAV_ROUTE_PIVOT_JOY_R, 0.05)  # firmware pure-turn threshold
+        self.assertGreater(r, 0.0)
+        self.assertLess(server._navigation_pivot_command(-1.0)[2], 0.0)
+        _, _, arc_r = server._navigation_arc_command([0, 0], [1.0, 0.3], 0.0, 0.25)
+        self.assertGreater(arc_r, 0.0, "yürürken düzeltme de aynı işareti kullanmalı")
+        self.assertGreater(abs(math.degrees(server._navigation_heading_error([0, 0], [-1.0, 0.0], 0.0))),
+                           server.NAV_ROUTE_PIVOT_START_DEG)
         self.assertAlmostEqual(server.NAV_ROUTE_GOAL_TOLERANCE_M, 0.10)
+
+    async def test_pivot_commits_direction_and_stops_when_turning_the_wrong_way(self):
+        sent = []
+        yaw = {"v": 0.0}
+
+        async def fake_direct(client, path, query, *, timeout=None):
+            sent.append((path, dict(query)))
+            if path == "/joy":
+                r = float(query["r"])
+                # Simulated robot obeys the WRONG sign: +r lowers map yaw.
+                yaw["v"] -= 0.04 * r
+            return httpx.Response(200, text='{"ok":true}', request=httpx.Request("GET", "http://spine"))
+
+        def snapshot(include_grid=False):
+            server._lidar_last_scan_ts = time.monotonic()
+            return {
+                "pose": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": yaw["v"], "trusted": True},
+                "local_slam": {"state": "TRACKING"}, "sensors": {"lidar": {"fresh": True}},
+                "goal": {"x_m": -1.0, "y_m": 0.05}, "approval_mode": "manual", "route_ok": True,
+            }
+
+        with patch.object(server, "_navigation_direct_request", fake_direct), \
+                patch.object(self.engine, "snapshot", snapshot), \
+                patch.object(server, "_get_lidar_distance_at_angle", lambda *a: 2.0), \
+                patch.object(server, "_lidar_points", [(float(a), 1500.0) for a in range(360)]), \
+                patch.object(server, "_lidar_online", True):
+            await server._run_navigation_platform_test(
+                [[0.0, 0.0], [-1.0, 0.05]], {"z": -60.0, "len": 40.0, "lift": 20.0, "spd": 1000.0})
+        status = server._navigation_platform_status
+        self.assertEqual(status["state"], "ABORTED")
+        self.assertIn("ters yöne", status["message"])
+        turns = {math.copysign(1, float(q["r"])) for p, q in sent if p == "/joy" and float(q["r"])}
+        self.assertEqual(len(turns), 1, "yerinde dönüş yön değiştirip titrememeli")
 
     def test_battery_gate_is_2s_and_ignores_unconnected_input(self):
         ok = dict(GOOD_TELEMETRY)

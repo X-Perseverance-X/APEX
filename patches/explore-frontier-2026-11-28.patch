@@ -1,8 +1,8 @@
 diff --git a/apex_server.py b/apex_server.py
-index c1b65bd..8b78c68 100644
+index c1b65bd..24dcda0 100644
 --- a/apex_server.py
 +++ b/apex_server.py
-@@ -469,21 +469,59 @@ _mapping_thread_started = False
+@@ -469,21 +469,64 @@ _mapping_thread_started = False
  # odometrisi henüz güvenilir olmadığı için süre, açıkça ayarlanabilir ölçülmüş
  # hız tahmininden hesaplanır; katı uzunluk/süre ve engel sınırları korunur.
  NAV_ROUTE_COMMAND_HZ = 10.0
@@ -30,9 +30,14 @@ index c1b65bd..8b78c68 100644
 +NAV_ROUTE_PIVOT_START_DEG = float(os.environ.get("APEX_NAV_PIVOT_START_DEG", "30"))
 +NAV_ROUTE_PIVOT_STOP_DEG = float(os.environ.get("APEX_NAV_PIVOT_STOP_DEG", "10"))
 +NAV_ROUTE_PIVOT_JOY_R = float(os.environ.get("APEX_NAV_PIVOT_JOY_R", "0.35"))
-+# A pivot that makes the heading error this much worse means the turn sign
-+# is wrong (or the pose is): stop rather than spin.
-+NAV_ROUTE_PIVOT_DIVERGE_DEG = 35.0
++# RPLIDAR reports angles clockwise while mapping_v2 treats them as CCW, so
++# the map frame is mirrored about +X (verified live 2026-11-28: the robot
++# turned away from a goal behind it). In that frame a positive heading error
++# needs a firmware RIGHT turn (+r). -1 encodes this; +1 is the unmirrored case.
++NAV_ROUTE_TURN_SIGN = -1.0 if os.environ.get("APEX_NAV_TURN_SIGN", "-1").strip().startswith("-") else 1.0
++# Measured turn (LiDAR-SLAM yaw) opposite to the commanded direction by more
++# than this means the sign or the pose is wrong: stop instead of spinning.
++NAV_ROUTE_PIVOT_WRONG_WAY_DEG = 20.0
  NAV_ROUTE_MIN_SCAN_POINTS = 35
  NAV_ROUTE_PROGRESS_TIMEOUT_S = 12.0
 -NAV_ROUTE_GAIT_LEN_MM = 32
@@ -68,7 +73,7 @@ index c1b65bd..8b78c68 100644
  _navigation_platform_status = {
      "state": "IDLE", "active": False, "message": "Rota yürütücüsü hazır",
      "max_duration_s": NAV_ROUTE_MAX_DURATION_S,
-@@ -1353,6 +1391,8 @@ async def lidar_motor(state: str | None = None):
+@@ -1353,6 +1396,8 @@ async def lidar_motor(state: str | None = None):
          })
      if state not in {"0", "1"}:
          return JSONResponse({"error": "state 0 veya 1 olmalı"}, status_code=400)
@@ -77,7 +82,7 @@ index c1b65bd..8b78c68 100644
      return JSONResponse(await _set_lidar_motor(state == "1"))
  
  # ─── AI TAKİP (kişi takibi) — detection_hud.py bu bayrağı /telemetry üzerinden
-@@ -1364,6 +1404,8 @@ async def ai_tracking(state: str = "1"):
+@@ -1364,6 +1409,8 @@ async def ai_tracking(state: str = "1"):
      global _ai_tracking_enabled
      requested = (state == "1")
      if requested:
@@ -86,7 +91,7 @@ index c1b65bd..8b78c68 100644
          tracking = await _vision_tracking_status()
          if tracking.get("state") != "locked" or not tracking.get("visible"):
              _ai_tracking_enabled = False
-@@ -1477,8 +1519,8 @@ async def ws_vision_control(ws: WebSocket):
+@@ -1477,8 +1524,8 @@ async def ws_vision_control(ws: WebSocket):
  async def lidar_nav(state: str = "1"):
      global _lidar_nav_enabled, _ai_tracking_enabled
      if state == "1":
@@ -97,7 +102,7 @@ index c1b65bd..8b78c68 100644
          try:
              telemetry = await _motion_start_telemetry()
          except RuntimeError as exc:
-@@ -1766,6 +1808,8 @@ async def navigation_maps():
+@@ -1766,6 +1813,8 @@ async def navigation_maps():
  async def navigation_mapping_start(request: Request):
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -106,7 +111,7 @@ index c1b65bd..8b78c68 100644
      if _navigation_platform_status.get("active"):
          return JSONResponse({"ok": False, "error": "Rota yürütülürken haritalama sıfırlanamaz"}, status_code=409)
      try:
-@@ -1788,6 +1832,9 @@ async def navigation_mapping_start(request: Request):
+@@ -1788,6 +1837,9 @@ async def navigation_mapping_start(request: Request):
  async def navigation_mapping_finish():
      if _mapping_engine is None or _map_archive is None:
          return _navigation_unavailable()
@@ -116,7 +121,7 @@ index c1b65bd..8b78c68 100644
      try:
          async with _mapping_archive_lock:
              # Loop detection, graph relaxation and grid rebuilding are bounded,
-@@ -1810,8 +1857,8 @@ async def navigation_mapping_finish():
+@@ -1810,8 +1862,8 @@ async def navigation_mapping_finish():
  async def navigation_mapping_load(request: Request):
      if _mapping_engine is None or _map_archive is None:
          return _navigation_unavailable()
@@ -127,7 +132,7 @@ index c1b65bd..8b78c68 100644
      try:
          payload = await request.json()
          map_id = str(payload["map_id"])
-@@ -1838,8 +1885,13 @@ def _navigation_telemetry_error(data: dict, require_stand: bool = True) -> str |
+@@ -1838,8 +1890,13 @@ def _navigation_telemetry_error(data: dict, require_stand: bool = True) -> str |
          return "IMU çevrimdışı"
      if abs(float(data.get("mpuP", 0.0))) > 45.0 or abs(float(data.get("mpuR", 0.0))) > 45.0:
          return "IMU güvenli eğim sınırı aşıldı"
@@ -143,7 +148,7 @@ index c1b65bd..8b78c68 100644
      return None
  
  
-@@ -1937,6 +1989,11 @@ async def _navigation_send_heartbeat(
+@@ -1937,6 +1994,11 @@ async def _navigation_send_heartbeat(
      raise RuntimeError("Hareket kalp atışı gönderilemedi")
  
  
@@ -155,14 +160,15 @@ index c1b65bd..8b78c68 100644
  def _navigation_require_ok(response: httpx.Response, message: str) -> None:
      if response.status_code < 400:
          return
-@@ -2002,12 +2059,24 @@ def _navigation_arc_command(
+@@ -2002,12 +2064,28 @@ def _navigation_arc_command(
          forward_sign = -1.0
          heading = (heading - math.copysign(math.pi, heading) + math.pi) % (2 * math.pi) - math.pi
      amplitude = max(0.0, min(float(magnitude), NAV_ROUTE_JOY_MAG))
 -    forward = forward_sign * amplitude * max(0.45, math.cos(heading))
+-    right_turn = -heading * amplitude * 0.7
 +    # Keep enough translation that the gait lifts its feet while correcting.
 +    forward = forward_sign * amplitude * max(0.70, math.cos(heading))
-     right_turn = -heading * amplitude * 0.7
++    right_turn = NAV_ROUTE_TURN_SIGN * -heading * amplitude * 0.7
      right_turn = max(-abs(forward) * 0.8, min(abs(forward) * 0.8, right_turn))
      return 0.0, forward, right_turn
  
@@ -173,15 +179,19 @@ index c1b65bd..8b78c68 100644
 +    return (heading + math.pi) % (2 * math.pi) - math.pi
 +
 +
-+def _navigation_pivot_command(heading_error: float) -> tuple[float, float, float]:
-+    """Pure in-place turn. Firmware +r turns right, so a left target gets -r."""
-+    return 0.0, 0.0, -math.copysign(abs(NAV_ROUTE_PIVOT_JOY_R), heading_error)
++def _navigation_pivot_command(direction: float) -> tuple[float, float, float]:
++    """Pure in-place turn that increases map yaw when ``direction`` > 0.
++
++    Firmware +r turns right (CW). In an unmirrored CCW map that lowers yaw,
++    so r = -direction; NAV_ROUTE_TURN_SIGN flips it for the mirrored map.
++    """
++    return 0.0, 0.0, NAV_ROUTE_TURN_SIGN * -math.copysign(abs(NAV_ROUTE_PIVOT_JOY_R), direction)
 +
 +
  def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[list[float], int, float]:
      if len(route) < 2:
          raise RuntimeError("Canlı rota waypoint üretmiyor")
-@@ -2031,7 +2100,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
+@@ -2031,7 +2109,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
      return target, target_index, math.hypot(float(target[0]) - px, float(target[1]) - py)
  
  
@@ -192,7 +202,7 @@ index c1b65bd..8b78c68 100644
      """Follow a planned route using live LiDAR-SLAM pose feedback.
  
      Time is only a watchdog. Direction and arrival are recomputed from the
-@@ -2066,8 +2137,9 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2066,8 +2146,9 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
                  motion_client, "/params",
                  # Firmware `spd` is cycle duration in milliseconds: 1800 is
                  # deliberately slower than the old 1000 ms route profile.
@@ -204,7 +214,7 @@ index c1b65bd..8b78c68 100644
                  timeout=1.0,
              )
              _navigation_require_ok(params, "Yavaş yürüyüş profili uygulanamadı")
-@@ -2077,90 +2149,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2077,90 +2158,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
                  timeout=NAV_PLATFORM_TEST_REQUEST_BUDGET_S,
              )
              _navigation_require_ok(mode, "Omurilik WALK moduna geçmedi")
@@ -302,7 +312,7 @@ index c1b65bd..8b78c68 100644
          _navigation_platform_status.update(
              state="COMPLETED", active=True, progress=1.0,
              message="Rota hedefi LiDAR-SLAM pozu ile doğrulandı; robot durduruldu",
-@@ -2182,10 +2177,180 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2182,10 +2186,190 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
          _navigation_platform_task = None
  
  
@@ -333,7 +343,10 @@ index c1b65bd..8b78c68 100644
 +    best_goal_distance = initial_goal_distance
 +    last_progress_at = started
 +    pivoting = False
-+    pivot_best_error = math.inf
++    pivot_direction = 0.0
++    pivot_last_yaw = 0.0
++    pivot_turned = 0.0
++    pivot_best_turned = 0.0
 +    while True:
 +        if time.monotonic() >= deadline:
 +            raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
@@ -383,18 +396,25 @@ index c1b65bd..8b78c68 100644
 +        heading_error = _navigation_heading_error([px, py], target, yaw)
 +        error_deg = abs(math.degrees(heading_error))
 +        if not pivoting and error_deg > NAV_ROUTE_PIVOT_START_DEG:
-+            pivoting, pivot_best_error = True, error_deg
++            # Commit to one direction for the whole pivot: near 180 deg the
++            # error sign flips every scan and would otherwise dither in place.
++            pivoting, pivot_direction = True, (1.0 if heading_error >= 0 else -1.0)
++            pivot_last_yaw, pivot_turned, pivot_best_turned = yaw, 0.0, 0.0
 +            last_progress_at = time.monotonic()
 +        elif pivoting and error_deg < NAV_ROUTE_PIVOT_STOP_DEG:
 +            pivoting = False
 +            last_progress_at = time.monotonic()
 +        if pivoting:
-+            if error_deg > pivot_best_error + NAV_ROUTE_PIVOT_DIVERGE_DEG:
-+                raise RuntimeError("Yerinde dönüş hedeften uzaklaştırıyor (dönüş yönü/poz tutarsız); güvenli durduruldu")
-+            if error_deg < pivot_best_error - 5.0:
-+                pivot_best_error = error_deg
++            step = (yaw - pivot_last_yaw + math.pi) % (2 * math.pi) - math.pi
++            pivot_last_yaw = yaw
++            pivot_turned += step * pivot_direction  # + = toward the goal
++            if pivot_turned < -math.radians(NAV_ROUTE_PIVOT_WRONG_WAY_DEG):
++                raise RuntimeError(
++                    f"Robot ters yöne döndü ({math.degrees(pivot_turned):.0f}°); dönüş işareti/poz tutarsız, durduruldu")
++            if pivot_turned > pivot_best_turned + math.radians(5.0):
++                pivot_best_turned = pivot_turned
 +                last_progress_at = time.monotonic()  # turning counts as progress
-+            joy_x, joy_y, joy_r = _navigation_pivot_command(heading_error)
++            joy_x, joy_y, joy_r = _navigation_pivot_command(pivot_direction)
 +        else:
 +            # Slow down near a waypoint but never below full foot lift.
 +            magnitude = max(NAV_ROUTE_MIN_JOY_MAG, NAV_ROUTE_JOY_MAG * min(1.0, target_distance / 0.40))
@@ -486,7 +506,7 @@ index c1b65bd..8b78c68 100644
      route = snapshot.get("route") or []
      if not snapshot.get("route_ok") or len(route) < 2:
          raise ValueError("Yürütülebilir rota parçası yok")
-@@ -2193,7 +2358,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2193,7 +2377,7 @@ async def _begin_navigation_execution() -> dict:
          raise ValueError("Rota zaten yürütülüyor")
  
      try:
@@ -495,7 +515,7 @@ index c1b65bd..8b78c68 100644
      except RuntimeError as exc:
          raise ValueError(str(exc)) from exc
      safety_error = _navigation_telemetry_error(telemetry)
-@@ -2224,7 +2389,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2224,7 +2408,7 @@ async def _begin_navigation_execution() -> dict:
  
      # Motor devreye girdikten sonra en az üç kabul edilmiş scan-match ile
      # ölçülmüş poz bekle. Sabit (0,0,0) veya bayat harita pozu ile yürümek yok.
@@ -504,7 +524,7 @@ index c1b65bd..8b78c68 100644
      for _ in range(40):
          if current.get("goal") != snapshot.get("goal"):
              raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
-@@ -2233,7 +2398,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2233,7 +2417,7 @@ async def _begin_navigation_execution() -> dict:
          if readiness.get("navigation_2d") and pose.get("trusted"):
              break
          await asyncio.sleep(0.10)
@@ -513,7 +533,7 @@ index c1b65bd..8b78c68 100644
      else:
          raise ValueError("LiDAR-SLAM güvenilir poz üretemedi; hareket başlatılmadı")
  
-@@ -2242,7 +2407,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2242,7 +2426,7 @@ async def _begin_navigation_execution() -> dict:
      if current.get("goal") != snapshot.get("goal"):
          raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
      if current.get("route") != route:
@@ -522,7 +542,7 @@ index c1b65bd..8b78c68 100644
              raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
          route = current.get("route") or []
      if not current.get("route_ok") or len(route) < 2:
-@@ -2257,15 +2422,183 @@ async def _begin_navigation_execution() -> dict:
+@@ -2257,15 +2441,183 @@ async def _begin_navigation_execution() -> dict:
          message="LiDAR güvenlikli rota yürütme başlatılıyor",
          max_duration_s=NAV_ROUTE_MAX_DURATION_S,
      )
@@ -707,7 +727,7 @@ index c1b65bd..8b78c68 100644
          if _navigation_platform_status.get("active"):
              await _cancel_navigation_platform_test("Yeni hedef seçildi")
          payload = await request.json()
-@@ -2290,6 +2623,7 @@ async def navigation_mode(request: Request):
+@@ -2290,6 +2642,7 @@ async def navigation_mode(request: Request):
      if _mapping_engine is None:
          return _navigation_unavailable()
      try:
@@ -715,7 +735,7 @@ index c1b65bd..8b78c68 100644
          payload = await request.json()
          result = _mapping_engine.set_approval_mode(str(payload["mode"]))
          if result.get("approved") and result.get("approval_mode") == "auto":
-@@ -2304,6 +2638,8 @@ async def navigation_mode(request: Request):
+@@ -2304,6 +2657,8 @@ async def navigation_mode(request: Request):
  async def navigation_approve():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -724,7 +744,7 @@ index c1b65bd..8b78c68 100644
      try:
          return JSONResponse({"ok": True, **await _begin_navigation_execution()})
      except ValueError as exc:
-@@ -2316,6 +2652,7 @@ async def navigation_approve():
+@@ -2316,6 +2671,7 @@ async def navigation_approve():
  async def navigation_clear():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -732,7 +752,7 @@ index c1b65bd..8b78c68 100644
      await _cancel_navigation_platform_test("Hedef/rota temizlendi")
      return JSONResponse({"ok": True, **_mapping_engine.clear_goal(), "platform_test": dict(_navigation_platform_status)})
  
-@@ -3080,9 +3417,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
+@@ -3080,9 +3436,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
      except Exception as e:
          return JSONResponse({"error": str(e)}, status_code=500)
  
