@@ -1,5 +1,5 @@
 diff --git a/apex_server.py b/apex_server.py
-index c1b65bd..24dcda0 100644
+index c1b65bd..5bad1ff 100644
 --- a/apex_server.py
 +++ b/apex_server.py
 @@ -469,21 +469,64 @@ _mapping_thread_started = False
@@ -148,7 +148,7 @@ index c1b65bd..24dcda0 100644
      return None
  
  
-@@ -1937,6 +1994,11 @@ async def _navigation_send_heartbeat(
+@@ -1937,6 +1994,21 @@ async def _navigation_send_heartbeat(
      raise RuntimeError("Hareket kalp atışı gönderilemedi")
  
  
@@ -157,10 +157,20 @@ index c1b65bd..24dcda0 100644
 +    return await asyncio.to_thread(_mapping_engine.snapshot, False)
 +
 +
++async def _navigation_spine_state_note() -> str:
++    """Why the spine refused motion, for the operator (best effort, read-only)."""
++    try:
++        t = await _navigation_read_telemetry()
++    except Exception:  # noqa: BLE001 - diagnostics only
++        return ""
++    return (f" · omurilik={t.get('spineState')} çıkış={'açık' if t.get('outputsArmed') else 'KAPALI'}"
++            f" failsafe={'VAR' if t.get('failsafe') else 'yok'} pil={float(t.get('batR') or 0):.2f} V")
++
++
  def _navigation_require_ok(response: httpx.Response, message: str) -> None:
      if response.status_code < 400:
          return
-@@ -2002,12 +2064,28 @@ def _navigation_arc_command(
+@@ -2002,12 +2074,28 @@ def _navigation_arc_command(
          forward_sign = -1.0
          heading = (heading - math.copysign(math.pi, heading) + math.pi) % (2 * math.pi) - math.pi
      amplitude = max(0.0, min(float(magnitude), NAV_ROUTE_JOY_MAG))
@@ -191,7 +201,7 @@ index c1b65bd..24dcda0 100644
  def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[list[float], int, float]:
      if len(route) < 2:
          raise RuntimeError("Canlı rota waypoint üretmiyor")
-@@ -2031,7 +2109,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
+@@ -2031,7 +2119,9 @@ def _navigation_next_waypoint(route: list[list[float]], pose: dict) -> tuple[lis
      return target, target_index, math.hypot(float(target[0]) - px, float(target[1]) - py)
  
  
@@ -202,7 +212,7 @@ index c1b65bd..24dcda0 100644
      """Follow a planned route using live LiDAR-SLAM pose feedback.
  
      Time is only a watchdog. Direction and arrival are recomputed from the
-@@ -2066,8 +2146,9 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2066,8 +2156,9 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
                  motion_client, "/params",
                  # Firmware `spd` is cycle duration in milliseconds: 1800 is
                  # deliberately slower than the old 1000 ms route profile.
@@ -214,7 +224,7 @@ index c1b65bd..24dcda0 100644
                  timeout=1.0,
              )
              _navigation_require_ok(params, "Yavaş yürüyüş profili uygulanamadı")
-@@ -2077,90 +2158,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2077,90 +2168,13 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
                  timeout=NAV_PLATFORM_TEST_REQUEST_BUDGET_S,
              )
              _navigation_require_ok(mode, "Omurilik WALK moduna geçmedi")
@@ -312,7 +322,7 @@ index c1b65bd..24dcda0 100644
          _navigation_platform_status.update(
              state="COMPLETED", active=True, progress=1.0,
              message="Rota hedefi LiDAR-SLAM pozu ile doğrulandı; robot durduruldu",
-@@ -2182,10 +2186,190 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
+@@ -2182,10 +2196,190 @@ async def _run_navigation_platform_test(route: list[list[float]], previous_param
          _navigation_platform_task = None
  
  
@@ -351,7 +361,7 @@ index c1b65bd..24dcda0 100644
 +        if time.monotonic() >= deadline:
 +            raise RuntimeError("Rota geri besleme zaman aşımına uğradı")
 +        if heartbeat.error:
-+            raise RuntimeError(heartbeat.error)
++            raise RuntimeError(heartbeat.error + await _navigation_spine_state_note())
 +        live = await _navigation_snapshot()
 +        pose = live.get("pose") or {}
 +        local_slam = live.get("local_slam") or {}
@@ -506,7 +516,7 @@ index c1b65bd..24dcda0 100644
      route = snapshot.get("route") or []
      if not snapshot.get("route_ok") or len(route) < 2:
          raise ValueError("Yürütülebilir rota parçası yok")
-@@ -2193,7 +2377,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2193,7 +2387,7 @@ async def _begin_navigation_execution() -> dict:
          raise ValueError("Rota zaten yürütülüyor")
  
      try:
@@ -515,7 +525,7 @@ index c1b65bd..24dcda0 100644
      except RuntimeError as exc:
          raise ValueError(str(exc)) from exc
      safety_error = _navigation_telemetry_error(telemetry)
-@@ -2224,7 +2408,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2224,7 +2418,7 @@ async def _begin_navigation_execution() -> dict:
  
      # Motor devreye girdikten sonra en az üç kabul edilmiş scan-match ile
      # ölçülmüş poz bekle. Sabit (0,0,0) veya bayat harita pozu ile yürümek yok.
@@ -524,7 +534,7 @@ index c1b65bd..24dcda0 100644
      for _ in range(40):
          if current.get("goal") != snapshot.get("goal"):
              raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
-@@ -2233,7 +2417,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2233,7 +2427,7 @@ async def _begin_navigation_execution() -> dict:
          if readiness.get("navigation_2d") and pose.get("trusted"):
              break
          await asyncio.sleep(0.10)
@@ -533,16 +543,20 @@ index c1b65bd..24dcda0 100644
      else:
          raise ValueError("LiDAR-SLAM güvenilir poz üretemedi; hareket başlatılmadı")
  
-@@ -2242,7 +2426,7 @@ async def _begin_navigation_execution() -> dict:
+@@ -2242,8 +2436,10 @@ async def _begin_navigation_execution() -> dict:
      if current.get("goal") != snapshot.get("goal"):
          raise ValueError("Hedef değişti; güncel rotayı yeniden onaylayın")
      if current.get("route") != route:
 -        if current.get("approval_mode") != "auto":
-+        if current.get("approval_mode") != "auto" and not exploration:
-             raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
+-            raise ValueError("Rota değişti; güncel rotayı yeniden onaylayın")
++        # The operator approved the goal; while the pose locked, new scans
++        # only refined the safe path to that same goal. Re-asking for approval
++        # here made roughly every other press fail with HTTP 409.
++        log.info("[NAV-ROUTE] Onay sırasında harita rotayı güncelledi; aynı hedefe güncel güvenli rota kullanılıyor")
          route = current.get("route") or []
      if not current.get("route_ok") or len(route) < 2:
-@@ -2257,15 +2441,183 @@ async def _begin_navigation_execution() -> dict:
+         raise ValueError("Güncel haritada yürütülebilir rota kalmadı")
+@@ -2257,15 +2453,185 @@ async def _begin_navigation_execution() -> dict:
          message="LiDAR güvenlikli rota yürütme başlatılıyor",
          max_duration_s=NAV_ROUTE_MAX_DURATION_S,
      )
@@ -699,6 +713,7 @@ index c1b65bd..24dcda0 100644
 +    try:
 +        status = _mapping_engine.start_exploration(NAV_EXPLORE_MAX_PATH_M)
 +    except ValueError as exc:
++        log.warning(f"[NAV-EXPLORE] Başlatma reddedildi: {exc}")
 +        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
 +    try:
 +        telemetry = await _navigation_read_telemetry()
@@ -706,6 +721,7 @@ index c1b65bd..24dcda0 100644
 +    except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
 +        safety_error = str(exc) or "Omurilik telemetrisi okunamadı"
 +    if safety_error:
++        log.warning(f"[NAV-EXPLORE] Ön kontrol reddetti: {safety_error}")
 +        status = _mapping_engine.stop_exploration(f"Ön kontrol: {safety_error}", "BLOCKED")
 +        return JSONResponse({"ok": False, "error": safety_error, "exploration": status}, status_code=409)
 +    _navigation_platform_status.clear()
@@ -727,7 +743,7 @@ index c1b65bd..24dcda0 100644
          if _navigation_platform_status.get("active"):
              await _cancel_navigation_platform_test("Yeni hedef seçildi")
          payload = await request.json()
-@@ -2290,6 +2642,7 @@ async def navigation_mode(request: Request):
+@@ -2290,6 +2656,7 @@ async def navigation_mode(request: Request):
      if _mapping_engine is None:
          return _navigation_unavailable()
      try:
@@ -735,7 +751,7 @@ index c1b65bd..24dcda0 100644
          payload = await request.json()
          result = _mapping_engine.set_approval_mode(str(payload["mode"]))
          if result.get("approved") and result.get("approval_mode") == "auto":
-@@ -2304,6 +2657,8 @@ async def navigation_mode(request: Request):
+@@ -2304,9 +2671,12 @@ async def navigation_mode(request: Request):
  async def navigation_approve():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -744,7 +760,11 @@ index c1b65bd..24dcda0 100644
      try:
          return JSONResponse({"ok": True, **await _begin_navigation_execution()})
      except ValueError as exc:
-@@ -2316,6 +2671,7 @@ async def navigation_approve():
++        log.warning(f"[NAV-ROUTE] Onay reddedildi: {exc}")
+         if not _navigation_platform_status.get("active"):
+             _navigation_platform_status.update(state="BLOCKED", active=False, message=str(exc))
+         return JSONResponse({"ok": False, "error": str(exc), "execution_locked": True}, status_code=409)
+@@ -2316,6 +2686,7 @@ async def navigation_approve():
  async def navigation_clear():
      if _mapping_engine is None:
          return _navigation_unavailable()
@@ -752,7 +772,7 @@ index c1b65bd..24dcda0 100644
      await _cancel_navigation_platform_test("Hedef/rota temizlendi")
      return JSONResponse({"ok": True, **_mapping_engine.clear_goal(), "platform_test": dict(_navigation_platform_status)})
  
-@@ -3080,9 +3436,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
+@@ -3080,9 +3451,27 @@ async def _proxy_to_esp32(path: str, query: dict, *, force_fresh: bool = False)
      except Exception as e:
          return JSONResponse({"error": str(e)}, status_code=500)
  
