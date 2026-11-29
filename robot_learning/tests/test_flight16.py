@@ -13,9 +13,10 @@ import flight16_export as export  # noqa: E402
 
 
 def test_start_marks():
-    # Up: front soles 4.0 cm behind the first nosing. Back: rear soles 4.7 cm
-    # on the landing side of the top nosing (where the ascent ends).
-    assert abs((UP_EDGE_X - STAND_FRONT_X) - 0.0402) < 5e-4
+    # Up: front soles 7.0 cm behind the first nosing (the bowed front tibiae
+    # clear it in STAND). Back: rear soles 4.7 cm on the landing side of the
+    # top nosing (where the ascent ends).
+    assert abs((UP_EDGE_X - STAND_FRONT_X) - 0.070) < 5e-4
     top_nosing = BACK_EDGE_X + (FLIGHT16.risers - 1) * FLIGHT16.tread_m
     assert abs((-STAND_FRONT_X - top_nosing) - 0.0472) < 5e-4
     assert abs(planned_sole_x(FLIGHT16.risers, 0.1) - (FLIGHT16.risers - 1) * FLIGHT16.tread_m - 0.0472) < 5e-4
@@ -61,3 +62,23 @@ def test_command_angles_match_firmware_ik():
             assert np.allclose(export.firmware_ik(leg, feet[leg]), angles[3 * leg : 3 * leg + 3], atol=0.05)
             checked += 1
     assert checked > 300
+
+
+def test_foot_tip_and_bowed_links():
+    """The CAD foot tip stands on the floor (no ball under it) and, in STAND at
+    the start mark, no leg link other than the soles touches anything."""
+    import mujoco
+
+    env = FlightEnv("flight16-up-8", randomize=False)
+    env.reset(seed=0)
+    m, d = env.model, env.data
+    for _ in range(1000):
+        mujoco.mj_step(m, d)
+    for leg in ("rf", "rm", "rr", "lf", "lm", "lr"):
+        g = m.geom(f"{leg}_tibia_cad").id
+        mesh = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[mesh] : m.mesh_vertadr[mesh] + m.mesh_vertnum[mesh]]
+        low = (v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g])[:, 2].min()
+        assert 0.0 <= low < 0.003  # the CAD tip, under ~1 mm of silicone
+    names = {m.geom(c.geom1).name + "|" + m.geom(c.geom2).name for c in d.contact[: d.ncon]}
+    assert names and all("foot_geom" in n for n in names), names

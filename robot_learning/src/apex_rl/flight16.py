@@ -220,13 +220,16 @@ def planned_sole_x(level: int, frac: float, f: StraightFlight = FLIGHT16, radius
 
 STAND_FRONT_X = _stand_front_x()
 # Start marks. The robot spawns at x = 0 in STAND. Going up its front soles
-# stand on the planner's first grid point (front pair at 90 % of the floor
-# cell before the first riser, 4 cm behind the nosing). Going down facing
+# stand START_FRONT_SETBACK_M behind the first nosing (see below). Going down facing
 # downhill, the front soles sit on the reversed plan's first point near the
 # top nosing. Walking down backwards replays the ascent in reverse, so its
 # robot starts where the ascent ends: STAND with the rear soles on the
 # ascent's last grid point, 4.7 cm behind the top nosing.
-UP_EDGE_X = STAND_FRONT_X - planned_sole_x(0, 0.9)
+# 2026-11-30: the front tibiae bow ~5 cm ahead of their soles at nosing height
+# in STAND, so 4 cm put them into the first nosing; the start mark is now
+# 7 cm (the opening re-foot walks the front pair up to the plan's first cell).
+START_FRONT_SETBACK_M = 0.07
+UP_EDGE_X = STAND_FRONT_X + START_FRONT_SETBACK_M
 DOWN_EDGE_X = STAND_FRONT_X + planned_sole_x(FLIGHT16.risers, 0.1) - (FLIGHT16.risers - 1) * FLIGHT16.tread_m
 BACK_EDGE_X = -(planned_sole_x(FLIGHT16.risers, 0.1) + STAND_FRONT_X)
 _FLAGS = {"link_contacts": True}
@@ -281,6 +284,161 @@ class FlightRandomization:
     tread_m: float = 0.004  # per-tread depth error (+-)
 
 
+# Foot tip, measured on the tibia CAD (mesh ``tibia_*``, tibia frame, x along
+# the link from the knee): the tip is a 12 mm thick blade ending 5.5 mm past
+# the link end (x = 0.1739 m) and 46 mm wide along the knee axis
+# (y = -0.015 ... +0.031 m on left legs, mirrored on right legs), covered by
+# ~1 mm of silicone. Contact shape: a capsule along the knee axis through the
+# link end whose radius and end caps enclose the blade, corners included.
+FOOT_TIP_RADIUS_M = 0.0075
+FOOT_TIP_Y_M = (-0.0117, 0.0279)  # left legs; right legs use the negatives, swapped
+# Horizontal clearance the planner keeps around a sole (setbacks from the
+# nosings and risers); the blade reaches up to ~3 cm behind the link end.
+FOOT_FOOTPRINT_M = 0.018
+
+
+def foot_tip_contacts(xml: str) -> str:
+    """Replace each ``*_foot_geom`` ball by the foot-tip capsule."""
+    root = ET.fromstring(xml)
+    for geom in root.iter("geom"):
+        name = geom.get("name", "")
+        if not name.endswith("_foot_geom"):
+            continue
+        lo, hi = FOOT_TIP_Y_M
+        if name.startswith("r"):
+            lo, hi = -hi, -lo
+        geom.set("type", "capsule")
+        geom.set("size", f"{FOOT_TIP_RADIUS_M:.6g}")
+        geom.set("fromto", f"0 {lo:.6g} 0 0 {hi:.6g} 0")
+        geom.attrib.pop("pos", None)
+    for site in root.iter("site"):
+        if site.get("name", "").endswith("_foot_site"):
+            site.set("size", "0.04")  # the touch sensor must cover the whole blade
+    return ET.tostring(root, encoding="unicode")
+
+
+# Femur and tibia are curved plates (the tibia bows ~5 cm to one side).
+# Colliding their CAD meshes means colliding the convex hulls, whose flat
+# chord across the inside of the bow touches nosings and the floor where the
+# real part has air. Here each link collides as boxes, one per 2 cm slab along
+# the link, each covering the mesh vertices of its slab (+-4 mm overlap); the
+# CAD meshes stay visual. The tibia tip is the foot capsule.
+SLAB_M = 0.02
+SLAB_OVERLAP_M = 0.004
+TIBIA_TIP_X_M = 0.160  # tibia frame; beyond it the foot capsule is the contact
+# The silicone-covered foot is the last ~5 cm of the tibia, not only its end:
+# an inclined tibia lands on the side of this region. Slab boxes past
+# SOLE_X_M count (and grip) as sole, and the sequence builder places the
+# lowest point of this region, not the link end, on the tread.
+SOLE_X_M = 0.118
+# The planner checks the tibia up to 3 cm before its end; below that the
+# blade stands on the tread by design and is judged in the physics instead.
+TIBIA_PROFILE_X_MAX_M = 0.138
+LINK_FRICTION = "0.42 0.42 0.003"  # printed link on marble (was the hull pairs' value)
+_POSITION_BIT = {"F": 4, "M": 8, "R": 16}
+
+
+def is_sole_geom(name: str) -> bool:
+    return name.endswith("_foot_geom") or "_tibia_sole" in name
+
+
+def _mesh_slabs(model, geom_name, x_max=None):
+    """(centre, half size) boxes in the link body frame covering a mesh geom."""
+    g = model.geom(geom_name).id
+    mesh = model.geom_dataid[g]
+    start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+    rot = np.zeros(9)
+    mujoco.mju_quat2Mat(rot, model.geom_quat[g])
+    pts = model.mesh_vert[start : start + count] @ rot.reshape(3, 3).T + model.geom_pos[g]
+    lo, hi = pts[:, 0].min(), pts[:, 0].max() if x_max is None else min(pts[:, 0].max(), x_max)
+    out = []
+    for x0 in np.arange(lo, hi, SLAB_M):
+        x1 = min(x0 + SLAB_M, hi)
+        sel = pts[(pts[:, 0] >= x0 - SLAB_OVERLAP_M) & (pts[:, 0] <= x1 + SLAB_OVERLAP_M)]
+        if len(sel) < 3:
+            continue
+        a, b = sel.min(axis=0), sel.max(axis=0)
+        a[0], b[0] = x0, x1
+        out.append(((a + b) / 2, np.maximum((b - a) / 2, 0.002)))
+    return out
+
+
+def link_profiles(model, step_m=0.01, tibia_x_max=None):
+    """Curved femur/tibia profiles for ``ascent_planner.links_clearance``.
+
+    Per leg (LEG_ORDER) and link, every ``step_m`` along the link: the slab's
+    centre off the link line in the leg plane, its extent along the joint axis
+    and its half thickness, from the CAD mesh. The tibia stops ``tibia_x_max``
+    from the knee (the sole region is checked as the sole).
+    """
+    from .contract import LEG_ORDER
+
+    out = {}
+    for link in ("femur", "tibia"):
+        rows = []
+        for leg in LEG_ORDER:
+            g = model.geom(f"{leg.lower()}_{link}_cad").id
+            mesh = model.geom_dataid[g]
+            start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+            rot = np.zeros(9)
+            mujoco.mju_quat2Mat(rot, model.geom_quat[g])
+            pts = model.mesh_vert[start : start + count] @ rot.reshape(3, 3).T + model.geom_pos[g]
+            hi = pts[:, 0].max() if (link == "femur" or tibia_x_max is None) else tibia_x_max
+            prof = []
+            for x in np.arange(max(pts[:, 0].min(), 0.0), hi + 1e-9, step_m):
+                sel = pts[np.abs(pts[:, 0] - x) <= 0.5 * step_m + SLAB_OVERLAP_M]
+                if len(sel) < 3:
+                    continue
+                a, b = sel.min(axis=0), sel.max(axis=0)
+                prof.append((x, 0.5 * (a[2] + b[2]), a[1], b[1], 0.5 * (b[2] - a[2])))
+            rows.append(np.array(prof))
+        k = min(len(r) for r in rows)
+        out[link] = np.stack([r[:k] for r in rows])
+    return out
+
+
+def link_slab_contacts(xml: str, terrain_names) -> str:
+    """Leg link collision as slab boxes (see above), soles unchanged.
+
+    Contact selection by bits (no explicit pairs, so the broad phase prunes):
+    terrain (floor, steps, nosings) accepts bit 2, carried by every leg link;
+    a leg's geoms carry its position bit (front/middle/rear) and accept the
+    other two, so neighbouring legs collide but a leg never with itself.
+    """
+    from .contract import LEG_ORDER
+
+    model = mujoco.MjModel.from_xml_string(xml)
+    root = ET.fromstring(xml)
+    bodies = {b.get("name"): b for b in root.iter("body")}
+    geoms = {g.get("name"): g for g in root.iter("geom")}
+    for name in ("floor", *terrain_names):
+        geoms[name].set("conaffinity", "3")
+    for leg in LEG_ORDER:
+        prefix = leg.lower()
+        own = _POSITION_BIT[leg[1]]
+        other = sum(_POSITION_BIT.values()) - own
+        for link, x_max in (("femur", None), ("tibia", TIBIA_TIP_X_M)):
+            for k, (centre, half) in enumerate(_mesh_slabs(model, f"{prefix}_{link}_cad", x_max)):
+                sole = link == "tibia" and centre[0] - half[0] >= SOLE_X_M - 1e-6
+                ET.SubElement(
+                    bodies[f"{prefix}_{link}"], "geom",
+                    name=f"{prefix}_{link}_{'sole' if sole else 'box'}{k}", type="box",
+                    pos=fmt(centre), size=fmt(half), density="0", group="3", rgba="0 0 0 0",
+                    contype=str(2 | own), conaffinity=str(other), priority="1",
+                    friction=LINK_FRICTION, condim="3", solref="0.009 1", margin="0.001",
+                )  # fmt: skip
+        coxa = geoms[f"{prefix}_coxa_cad"]
+        coxa.set("contype", str(2 | own))
+        coxa.set("conaffinity", str(other))
+        coxa.set("priority", "1")
+        coxa.set("friction", LINK_FRICTION)
+        coxa.set("margin", "0.001")
+        foot = geoms[f"{prefix}_foot_geom"]
+        foot.set("contype", str(1 | own))
+        foot.set("conaffinity", str(1 | other))
+    return ET.tostring(root, encoding="unicode")
+
+
 class FlightEnv(LocomotionEnv):
     """Flight course physics; ``reset`` samples the robot and stair variation."""
 
@@ -296,14 +454,55 @@ class FlightEnv(LocomotionEnv):
         self._terrain_geom_ids = [self.model.geom(n).id for n in self.course.terrain_names]
         self._nominal_geom_pos = self.model.geom_pos.copy()
         self._nominal_geom_size = self.model.geom_size.copy()
+        self._sole_ids = [g for g in range(self.model.ngeom)
+                          if is_sole_geom(self.model.geom(g).name)]  # fmt: skip
         self.sample = {}
 
     def _model_xml(self) -> str:
+        # The real foot is the printed tibia tip under thin silicone, not the
+        # 18 mm ball of the shared model (that ball held the tip ~11 mm above
+        # the tread). Only this environment changes; meta1.json is untouched.
+        self.config = {**self.config, "foot_radius_m": FOOT_TIP_RADIUS_M}
         xml = apply_knee_stops(self.course.scene(self.config))
-        return add_leg_contacts(xml, self.course.terrain_names)
+        xml = foot_tip_contacts(xml)
+        return link_slab_contacts(xml, self.course.terrain_names)
 
     def _observation(self) -> np.ndarray:
         return Meta1Env._observation(self)
+
+    @property
+    def foot_tip_points(self):
+        """Per leg (LEG_ORDER): tibia-frame CAD vertices of the foot region
+        (x >= SOLE_X_M; ~1 mm of silicone lies over them) and points on the
+        foot capsule surface, for placing the region's lowest point on a tread."""
+        if getattr(self, "_tip_points", None) is None:
+            from .contract import LEG_ORDER
+
+            out = []
+            for leg in LEG_ORDER:
+                g = self.model.geom(f"{leg.lower()}_tibia_cad").id
+                mesh = self.model.geom_dataid[g]
+                a, n = self.model.mesh_vertadr[mesh], self.model.mesh_vertnum[mesh]
+                rot = np.zeros(9)
+                mujoco.mju_quat2Mat(rot, self.model.geom_quat[g])
+                pts = self.model.mesh_vert[a : a + n] @ rot.reshape(3, 3).T + self.model.geom_pos[g]
+                pts = pts[pts[:, 0] >= SOLE_X_M]
+                lo, hi = FOOT_TIP_Y_M if leg[0] == "L" else (-FOOT_TIP_Y_M[1], -FOOT_TIP_Y_M[0])
+                # the capsule (lowest when the tibia stands upright) as rings of points
+                ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+                ring = [(xb + FOOT_TIP_RADIUS_M * np.cos(t), yb, FOOT_TIP_RADIUS_M * np.sin(t))
+                        for yb in np.linspace(lo, hi, 5) for t in ang
+                        for xb in (float(self.config["links_m"]["tibia"]),)]  # fmt: skip
+                out.append((pts, np.array(ring)))
+            self._tip_points = out
+        return self._tip_points
+
+    @property
+    def link_profiles(self):
+        """Curved femur/tibia profiles for the planner's link clearance checks."""
+        if getattr(self, "_link_profiles", None) is None:
+            self._link_profiles = link_profiles(self.model, tibia_x_max=TIBIA_PROFILE_X_MAX_M)
+        return self._link_profiles
 
     @property
     def total_mass(self) -> float:
@@ -370,6 +569,9 @@ class FlightEnv(LocomotionEnv):
         self._set_com_forward(com)
         self.model.geom_friction[0, 0] = friction
         self.model.geom_friction[self._terrain_ids, 0] = friction
+        # MuJoCo uses the larger friction of the two geoms; the soles carry the
+        # sampled value too, otherwise their own 1.0 would hide slippery marble.
+        self.model.geom_friction[self._sole_ids, 0] = friction
         self.supply_scale = volts / 8.2
         self.pack_voltage_proxy_v = volts
         self.model.actuator_forcerange[self._legs] = (

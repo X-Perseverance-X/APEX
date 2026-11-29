@@ -1,4 +1,41 @@
-# META-1 · 16 cm düz merdiven: çıkış (hazır) ve iniş (sürüyor) — 2026-11-29
+# META-1 · 16 cm düz merdiven — 2026-11-29 (30 Kasım güncellemesi en üstte)
+
+## ⚠️ 2026-11-30: 29 Kasım çıkış sekansı geri çekildi, robotta çalıştırma
+
+29 Kasım'daki `flight16-up.json` simülasyonda **18 mm yarıçaplı top ayak** ve
+**düz çubuk femur/tibia** ile eğitilmişti. Gerçek ayak ise tibianın ince
+silikonlu CAD ucu; femur ve tibia da kavisli plakalar. Model düzeltilince
+(`robot_learning/src/apex_rl/flight16.py`):
+
+- Top, CAD ucunu ~11 mm havada tutuyordu: bacaklar fiilen ~1 cm uzundu.
+  Temas artık ucu saran kapsül ve tibianın son ~5 cm'si (eğik bacak yanıyla basar).
+- Bacak çarpışması dışbükey zarf yerine 2 cm'lik dilim kutularıyla yapılıyor
+  (zarf, kavisin içinde olmayan temas üretiyordu, gerçek olanları kaçırıyordu).
+- Planlayıcı femur/tibianın gerçek kavisli profilini kullanıyor
+  (`ascent_planner.links_clearance`, `LegGeometry.profiles`).
+- STAND'de ön tibialar ayağın ~5 cm önüne taşıyor: başlangıç işareti
+  **ön ayaklar ilk burnun 7 cm gerisinde** (4 cm'de burna gömülüyorlardı).
+- Mermer kayganlığı artık gerçekten etkili (ayağın 1.0 sürtünmesi gizliyordu).
+- Sekans üretici, her pozda ayak bölgesinin en alçak noktasını basamağa koyuyor.
+
+Bu modelde eski sekans ve yeni eğitimin ilk denemesi başarısız: robot 12. adımda
+(arka bacak ilk basamağa) devriliyor. Bulunan nedenler:
+
+1. Toplu duruşlarda bacaklar birbirine değiyor (ör. RR dizi RM femuruna);
+   kalça servoları 1,2 Nm sınırında kalıyor, ayaklar kayıyor.
+2. Açık çevrim kayma: robot 12 adımda 4–7 cm geri kayıyor, arka ayak burnu ıskalıyor.
+3. Kütle merkezi 0–5 cm aralığının tamamı için çözüm yok; 2–4 cm (ve tek değer) için var.
+4. Altı ayağın her basamakta toplanması bu geometride zorunlu: arka bacak, ön çift
+   iki basamak yukarıdayken diz sınırı yüzünden çıkamıyor (yayılmış yürüyüş aranıp bulunamadı).
+
+Pi oynatıcısı artık eski modelle üretilmiş sekansları reddediyor
+(`robot_model` alanı); `deploy_stairs.ps1` Pi'deki eski sekansı siler.
+Eski dosya: `deploy/stairs/obsolete/flight16-up-ballfoot-2026-11-29.json`.
+Aşağıdaki 29 Kasım metni tarihçe olarak duruyor; komutları uygulama.
+
+---
+
+# (Tarihçe) 29 Kasım: çıkış ve iniş
 
 Bu merdiven için simülasyonda eğitilmiş çıkış sekansı ve onu robota
 oynatan Pi programı (iniş üzerinde çalışılıyor, aşağıya bak). ESP yeniden yazılmadı ve flaşlanmadı:

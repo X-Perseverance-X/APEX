@@ -78,6 +78,8 @@ class SequenceBuilder:
         self.env = env
         self.params = params or SequenceParams()
         self.geom = LegGeometry.from_env(env)
+        self.tip = getattr(env, "foot_tip_points", None)  # None: point feet at the link end
+        self.sole_r = float(env.config["foot_radius_m"])
         self.low, self.high = env.joint_low.copy(), env.joint_high.copy()
         course = env.course
         frame = plan["frame"]
@@ -112,11 +114,56 @@ class SequenceBuilder:
         q = np.zeros(18)
         ok = True
         for leg in range(6):
-            p = world_to_leg(self.geom, leg, np.asarray(feet[leg]), np.asarray(body), rot)
+            target = np.asarray(feet[leg], float)
+            if self.tip is not None:
+                target = self._sole_target(leg, target, np.asarray(body, float), rot)
+            p = world_to_leg(self.geom, leg, target, np.asarray(body), rot)
             angles, reach, _ = self.geom.ik(leg, p)
             q[3 * leg : 3 * leg + 3] = angles
             ok &= bool(reach)
         return np.clip(q, self.low, self.high), ok
+
+    def _tip_lowest(self, leg, angles, body, rot):
+        """World height of the lowest point of the foot region for leg joint angles."""
+        mesh, ring = self.tip[leg]
+        length, a, _ = self.geom.lengths
+        co, sh, kn = angles
+        ang = sh + kn
+        er = np.array([math.cos(co), math.sin(co), 0.0])
+        ez = np.array([0.0, 0.0, 1.0])
+        ep = np.array([-math.sin(co), math.cos(co), 0.0])
+        knee = (length + a * math.cos(sh)) * er + a * math.sin(sh) * ez
+        d = math.cos(ang) * er + math.sin(ang) * ez
+        nz = -math.sin(ang) * er + math.cos(ang) * ez
+        lowest = np.inf
+        for pts, inset in ((mesh, 0.001), (ring, 0.0)):
+            leg_pts = knee + np.outer(pts[:, 0], d) + np.outer(pts[:, 1], ep) + np.outer(pts[:, 2], nz)
+            c, s_ = math.cos(self.geom.mount[leg]), math.sin(self.geom.mount[leg])
+            bp = np.stack((leg_pts[:, 0] * c - leg_pts[:, 1] * s_,
+                           leg_pts[:, 0] * s_ + leg_pts[:, 1] * c, leg_pts[:, 2]), -1)  # fmt: skip
+            world_z = (bp + self.geom.hip[leg]) @ rot[2] + body[2]
+            lowest = min(lowest, float(world_z.min()) - inset)
+        return lowest
+
+    def _sole_target(self, leg, foot, body, rot):
+        """IK target for the link end such that the lowest point of the foot
+        region (not the link end) is where the plan puts the sole bottom.
+
+        The plan's foot point stands ``foot_radius_m`` above the sole bottom,
+        true for an upright tibia; an inclined one touches with the side of
+        its last few centimetres first. Iterated: the correction changes the
+        knee angle and hence the inclination.
+        """
+        want = foot[2] - self.sole_r
+        target = foot.copy()
+        for _ in range(4):
+            p = world_to_leg(self.geom, leg, target, body, rot)
+            angles, _, _ = self.geom.ik(leg, p)
+            err = want - self._tip_lowest(leg, angles, body, rot)
+            target[2] += err
+            if abs(err) < 2e-4:
+                break
+        return target
 
     # ------------------------------------------------------------- timing
     def _emit(self, pose_at, label, *, min_s=None):
@@ -327,6 +374,29 @@ def build_sequence(env, plan, params=None, *, refoot=None, checker=None, refine=
 
 
 # ------------------------------------------------------------------ runner
+def lead_targets(frames, lead):
+    """Joint targets sent ahead of time: frame ``i`` sends frame ``i + lead``,
+    never past the last frame of the same label (a step's motion ends where
+    it was planned to end).
+
+    At 10 Hz the firmware's MANUAL limiter (24 deg/s, 60 deg/s^2) brakes
+    towards every target it is about to reach, so a joint fed one frame at a
+    time cannot run faster than ~12 deg/s and joints lag by different
+    amounts: the soles then slide against each other. Two frames ahead every
+    joint runs at its planned speed, all shifted by the same 0.2 s.
+    """
+    n = len(frames)
+    if lead <= 0 or n == 0:
+        return [f[1] for f in frames]
+    end = [0] * n
+    last = n - 1
+    for i in range(n - 1, -1, -1):
+        if i < n - 1 and frames[i + 1][3] != frames[i][3]:
+            last = i
+        end[i] = last
+    return [frames[min(i + lead, end[i])][1] for i in range(n)]
+
+
 class FirmwareManualFilter:
     """ESP v57.38 MANUAL-mode trapezoidal limiter, per joint, in degrees."""
 
@@ -446,8 +516,9 @@ class SequenceRunner:
     step) from its own committed state; a rejected chunk is rewound.
     """
 
-    def __init__(self, env, rate_hz=10.0):
+    def __init__(self, env, rate_hz=10.0, lead_frames=0):
         self.env = env
+        self.lead = int(lead_frames)
         self.filt = FirmwareManualFilter(env.data.ctrl[env._legs].copy())
         self.per_frame = max(1, round((1.0 / rate_hz) / FIRMWARE_DT))
         self.chassis = set(env._chassis_geoms)
@@ -462,7 +533,7 @@ class SequenceRunner:
             name = model.geom(g).name or ""
             if name[:3] in prefixes:
                 self.leg_of[g] = prefixes.index(name[:3])
-                self.sole[g] = name.endswith("foot_geom")
+                self.sole[g] = name.endswith("foot_geom") or "_tibia_sole" in name
         self._force = np.zeros(6)
         self.ticks = 0
         self._saved = mujoco.MjData(env.model)
@@ -486,7 +557,9 @@ class SequenceRunner:
              "shin_load_s": 0.0, "max_shin_load_n": 0.0, "interleg_s": 0.0,
              "max_interleg_n": 0.0}  # fmt: skip
         err = 0.0
-        for index, (_, q, planned_pitch, label) in enumerate(frames):
+        targets = lead_targets(frames, self.lead)
+        for index, (_, _q, planned_pitch, label) in enumerate(frames):
+            q = targets[index]
             for _ in range(self.per_frame):
                 env._apply_joint_targets(self.filt.step(q))
                 self.ticks += 1
@@ -537,11 +610,36 @@ class SequenceRunner:
                     on_tick(self, label)
                 if m["fallen"] or err > give_up_deg:
                     m["end_tilt_error_deg"] = err
-                    m["end_contacts"] = int(env._contacts().sum())
+                    touch = self.sole_touch()
+                    m["end_contacts"] = int(touch.sum())
+                    m["end_missing"] = [LEGS6[i] for i, c in enumerate(touch) if not c]
                     return m
         m["end_tilt_error_deg"] = err
-        m["end_contacts"] = int(env._contacts().sum())
+        touch = self.sole_touch()
+        m["end_contacts"] = int(touch.sum())
+        m["end_missing"] = [LEGS6[i] for i, c in enumerate(touch) if not c]
         return m
+
+    def sole_touch(self, gap_m=0.0025):
+        """Per leg: the sole touches a surface (within ``gap_m``, 2.5 mm: no visible gap), however light the load.
+
+        Six planted soles share the weight unevenly (one may carry < 0.2 N,
+        the foot switch threshold) while still standing on the tread; a sole
+        is missing only when it is really off the surface.
+        """
+        data = self.env.data
+        out = np.zeros(6, bool)
+        for i in range(data.ncon):
+            c = data.contact[i]
+            if c.dist > gap_m:
+                continue
+            for g in (c.geom1, c.geom2):
+                if self.sole[g]:
+                    out[self.leg_of[g]] = True
+        return out
+
+
+LEGS6 = ("RF", "RM", "RR", "LF", "LM", "LR")
 
 
 def save_frames(path, frames, meta):

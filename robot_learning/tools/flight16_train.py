@@ -395,10 +395,14 @@ def local_search(cand, worst, evaluate, valid, iters, rewind):
 LIMITS = {"shin_n": 3.0, "interleg_n": 12.0}  # set from the command line
 
 
-def judge(results, accept_deg):
+def judge(results, accept_deg, may_lift=None):
     """(accepted, score): score is the worst tilt (deg) plus penalties for a
     leg link other than the sole bearing on the stairs (the shin resting on a
-    nosing) and for legs pressing on each other, in deg per N over the limit."""
+    nosing) and for legs pressing on each other, in deg per N over the limit.
+
+    Every sole must touch at the end of a step, except ``may_lift``: the leg
+    the next step lifts may end the step resting just off the surface (six
+    stiff legs share the weight unevenly; it is unloaded anyway next)."""
     shin = max(r.get("max_shin_load_n", 0.0) for r in results)
     between = max(r.get("max_interleg_n", 0.0) for r in results)
     worst = max(r["max_tilt_error_deg"] for r in results)
@@ -406,11 +410,16 @@ def judge(results, accept_deg):
              + 0.5 * max(0.0, between - LIMITS["interleg_n"]))  # fmt: skip
     ok = shin <= LIMITS["shin_n"] and between <= LIMITS["interleg_n"] and all(
         not r["fallen"] and r["max_tilt_error_deg"] < accept_deg and r["chassis_contact_s"] <= 0.2
-        and r["end_contacts"] >= 6 and r["end_tilt_error_deg"] < 3.0
+        and (r["end_contacts"] >= 6 or (may_lift is not None and r.get("end_missing") == [may_lift]))
+        and r["end_tilt_error_deg"] < 3.0
         for r in results
     )  # fmt: skip
     return bool(ok), float(score)
 
+
+# Simulation robot model the sequence was trained on; the Pi player refuses
+# sequences of older models (the 18 mm ball feet / straight-link model).
+ROBOT_MODEL = "meta1-cadfoot-bowedlinks-2026-11-30"
 
 CLAMP_MARGIN_DEG = 3.5  # the exporter requires 3 deg inside the firmware clamp
 
@@ -438,7 +447,7 @@ def train(a):
     from flight16_plan import robot_model
 
     from apex_rl.flight16 import UP_EDGE_X, FlightEnv
-    from apex_rl.flight_sequence import SequenceBuilder, SequenceParams, stand_body, stand_feet
+    from apex_rl.flight_sequence import LEGS6, SequenceBuilder, SequenceParams, stand_body, stand_feet
 
     up = a.variant == "up"
     LIMITS.update(shin_n=a.shin_max_n, interleg_n=a.interleg_max_n)
@@ -521,6 +530,8 @@ def train(a):
                 print("--max-steps reached (test run, nothing saved)", flush=True)
                 return
             t1 = time.time()
+            following = order[n_done + 1] if n_done + 1 < len(order) else None
+            next_leg = None if following is None else LEGS6[builder.steps[following]["leg"]]
             cands = candidates(builder, st, frame, robot, a.candidates, a.motion_weight)
             # Raised copies of the best candidates: a body low over the treads
             # lets a shin rest on a nosing, which the static checks (idealised
@@ -549,12 +560,13 @@ def train(a):
                         print(f"    {note.strip()}: clamp margin {margin:.1f}°", flush=True)
                     return False, 99.0, None
                 res = play(builder.frames[snap[1]:])
-                ok, worst = judge(res, a.accept_deg)
+                ok, worst = judge(res, a.accept_deg, next_leg)
                 tried.append({"candidate": ci, "static": cand.get("static"), "worst_tilt_deg": round(worst, 2),
                               "ok": ok, "saturated_s": round(max(r["saturated_s"] for r in res), 2),
                               "min_contacts": min(r["min_contacts"] for r in res),
                               "per_worker": [round(r["max_tilt_error_deg"], 1) for r in res],
                               "end_contacts": [r["end_contacts"] for r in res],
+                              "missing": [r.get("end_missing", []) for r in res],
                               "chassis_s": [round(r["chassis_contact_s"], 2) for r in res],
                               "shin_n": round(max(r["max_shin_load_n"] for r in res), 1),
                               "interleg_n": round(max(r["max_interleg_n"] for r in res), 1)})  # fmt: skip
@@ -667,6 +679,7 @@ def save_sequences(frames, params, report, variant, course):
 
     meta = {"params": params.to_dict(), "unchecked_shifts": report["unchecked_shifts"],
             "trained": True, "weak_steps": report["weak_steps"],
+            "robot_model": ROBOT_MODEL,
             "com_range_m": report["com_range_m"]}  # fmt: skip
     save_frames(RUNS / f"sequence-{variant}.json", frames, meta | {"variant": variant, "course": course})
     return {variant: (course, frames)}

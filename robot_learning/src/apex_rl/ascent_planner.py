@@ -17,6 +17,10 @@ import numpy as np
 
 KNEE_PLAN_MIN = math.radians(-146.0)  # 3 degrees inside the -149 degree command stop
 JOINT_MARGIN = math.radians(4.0)
+# A swinging leg carries no load; callers may let it fold further than a
+# standing one (still inside the -149 degree command stop). Default: the same.
+SWING_KNEE_MIN = None  # None: KNEE_PLAN_MIN
+SWING_JOINT_MARGIN = None  # None: JOINT_MARGIN
 # Static estimate vs. MuJoCo: 1.2-1.45 x the measured servo load in planted
 # climbing poses (it ignores link weight carried below each joint). 1.15 of the
 # estimate is about 0.80-0.95 of the episode's servo limit.
@@ -42,6 +46,10 @@ class LegGeometry:
     low: np.ndarray  # (18,)
     high: np.ndarray  # (18,)
     radius: float
+    # Optional curved-link profiles (see links_clearance): {"femur"|"tibia":
+    # (6, n, 5) arrays of x along the link, z off the link line in the leg
+    # plane, y lo/hi along the joint axis, half thickness in z}. None: straight links.
+    profiles: dict | None = None
 
     @classmethod
     def from_env(cls, env):
@@ -52,6 +60,7 @@ class LegGeometry:
             env.joint_low.copy(),
             env.joint_high.copy(),
             env.config["foot_radius_m"],
+            getattr(env, "link_profiles", None),
         )
 
     def to_leg(self, leg, body_points):
@@ -69,8 +78,12 @@ class LegGeometry:
             + self.hip[leg]
         )
 
-    def ik(self, leg, leg_points):
-        """Unclipped joint angles, a reachability flag and the smallest joint margin."""
+    def ik(self, leg, leg_points, *, knee_min=None, need=None):
+        """Unclipped joint angles, a reachability flag and the smallest joint margin.
+
+        ``knee_min``/``need`` override the planning knee limit and the joint
+        margin (default ``KNEE_PLAN_MIN`` and ``JOINT_MARGIN``).
+        """
         length, a, b = self.lengths
         x, y, z = leg_points[..., 0], leg_points[..., 1], leg_points[..., 2]
         radius = np.hypot(x, y) - length
@@ -82,9 +95,9 @@ class LegGeometry:
         q = np.stack((coxa, shoulder, knee), -1)
         lim = slice(3 * leg, 3 * leg + 3)
         low = self.low[lim].copy()
-        low[2] = max(low[2], KNEE_PLAN_MIN)
+        low[2] = max(low[2], KNEE_PLAN_MIN if knee_min is None else knee_min)
         margin = np.minimum(q - low, self.high[lim] - q).min(axis=-1)
-        return q, reach & (margin >= JOINT_MARGIN), margin
+        return q, reach & (margin >= (JOINT_MARGIN if need is None else need)), margin
 
     def jacobian(self, q):
         length, a, b = self.lengths
@@ -219,8 +232,37 @@ def stance_links(geom, legs, q, c, s, body, rot):
     return pts[:, 0], pts[:, 1], pts[:, 2]
 
 
+LINK_MARGIN = 0.006  # curved profiles: clearance kept beyond the CAD surface
+
+
+def _profile_points(geom, legs, q, link):
+    """Leg-frame sample points of a curved link (n, k, 3) and their half thickness (n, k)."""
+    prof = geom.profiles[link][legs]  # (n, k, 5)
+    length, a, _ = geom.lengths
+    co, sh, kn = q[:, 0], q[:, 1], q[:, 2]
+    ang = sh if link == "femur" else sh + kn
+    r0 = np.full_like(co, length) if link == "femur" else length + a * np.cos(sh)
+    z0 = np.zeros_like(co) if link == "femur" else a * np.sin(sh)
+    x, zc, ylo, yhi, hz = (prof[..., i] for i in range(5))
+    pts = []
+    for yy in (ylo, 0.5 * (ylo + yhi), yhi):  # both plate edges and the middle
+        r = r0[:, None] + x * np.cos(ang)[:, None] - zc * np.sin(ang)[:, None]
+        z = z0[:, None] + x * np.sin(ang)[:, None] + zc * np.cos(ang)[:, None]
+        cc, ss = np.cos(co)[:, None], np.sin(co)[:, None]
+        pts.append(np.stack((r * cc - yy * ss, r * ss + yy * cc, z), -1))
+    return np.concatenate(pts, 1), np.concatenate([hz] * 3, 1)
+
+
 def links_clearance(geom, legs, q, c, s, body, rot, steps):
     """Per-leg femur/tibia clearance to the step solids minus the link half thickness."""
+    if geom.profiles is not None:
+        worst = np.full(len(legs), np.inf)
+        for link in ("femur", "tibia"):
+            pts, half = _profile_points(geom, legs, q, link)
+            world = _batch_world(geom, legs, pts, c, s, body, rot)
+            gap = _step_distance(world, steps) - half - LINK_MARGIN
+            worst = np.minimum(worst, gap.min(axis=1))
+        return worst
     femur, knee, foot = stance_links(geom, legs, q, c, s, body, rot)
     direction = foot - knee
     norm = np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-6)
@@ -342,7 +384,7 @@ def check_swing(geom, leg, path, body, pitch, others, steps, *, gap=0.05):
     """Reach and knee margin along the whole swing, sole/riser and neighbour clearance."""
     rot = rotation(pitch)
     p = world_to_leg(geom, leg, path, body, rot)
-    q, ok, margin = geom.ik(leg, p)
+    q, ok, margin = geom.ik(leg, p, knee_min=SWING_KNEE_MIN, need=SWING_JOINT_MARGIN)
     if not ok.all():
         return StepCheck(False, f"{LEGS[leg]} swing reach", reach_margin=float(margin.min()))
     start = path[0]

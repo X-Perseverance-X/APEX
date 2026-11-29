@@ -179,6 +179,7 @@ def main():
         "trained": meta.get("trained", False),
         "com_range_m": meta.get("com_range_m"),
         "weak_steps": meta.get("weak_steps"),
+        "robot_model": meta.get("robot_model"),
         "source_sha256_16": source,
         "start_note": a.start_note,
         "labels": labels,

@@ -89,7 +89,8 @@ def sequence(n=12, pitch_deg=0.0):
         frames.append([angles, pitch_deg, 0 if i < n // 2 else 1])
     return {"format": "apex-stair-sequence-1", "firmware": player.FIRMWARE, "rate_hz": 10,
             "variant": "up", "labels": ["start", "01 RF adım"], "frames": frames,
-            "com_range_m": [0.0, 0.05], "report": {"frames": n, "duration_min": 0.0}}
+            "com_range_m": [0.0, 0.05], "report": {"frames": n, "duration_min": 0.0},
+            "robot_model": player.ROBOT_MODELS[0]}
 
 
 def test_stand_angles_match_firmware_ik():
@@ -107,6 +108,10 @@ def test_preflight_ok_and_refusals(robot):
     assert any("pil" in p for p in player.preflight(seq))
     robot.battery, robot.state = 8.0, "WALK"
     assert any("STAND" in p for p in player.preflight(seq))
+    robot.state = "STAND"
+    old = dict(seq)
+    old.pop("robot_model")  # the 2026-11-29 ball-foot sequences
+    assert any("eski simülasyon" in p for p in player.preflight(old))
 
 
 def test_play_streams_changed_legs_only(robot):

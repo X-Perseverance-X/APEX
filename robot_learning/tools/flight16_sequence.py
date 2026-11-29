@@ -120,7 +120,8 @@ def make_checker_and_refoot(env, direction, com):
             for leg in todo:
                 stance = np.ones(6, bool)
                 stance[leg] = False
-                detail = flat.holds(feet - shift, stance, (leg, target[leg] - shift))
+                detail = flat.holds(feet - shift, stance, (leg, target[leg] - shift),
+                                    prefer=(builder.state[0] - shift, builder.state[1]))  # fmt: skip
                 if detail is None:
                     continue
                 builder.body_to(detail["body"] + shift, detail["pitch"], f"{where} hazırlık")
@@ -134,7 +135,8 @@ def make_checker_and_refoot(env, direction, com):
                 half = feet[leg] + 0.5 * (target[leg] - feet[leg])
                 stance = np.ones(6, bool)
                 stance[leg] = False
-                detail = flat.holds(feet - shift, stance, (leg, half - shift))
+                detail = flat.holds(feet - shift, stance, (leg, half - shift),
+                                    prefer=(builder.state[0] - shift, builder.state[1]))  # fmt: skip
                 if detail is None:
                     raise RuntimeError(f"re-foot ({where}) leg {leg} not movable")
                 builder.body_to(detail["body"] + shift, detail["pitch"], f"{where} hazırlık")

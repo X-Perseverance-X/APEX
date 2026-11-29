@@ -148,7 +148,15 @@ def preflight(seq: dict) -> list[str]:
         problems.append(f"sekansın ilk karesi STAND'den {worst:.1f}° farklı")
     if seq.get("firmware") != FIRMWARE:
         problems.append(f"sekans {seq.get('firmware')} için üretilmiş")
+    if seq.get("robot_model") not in ROBOT_MODELS:
+        problems.append("sekans eski simülasyon modeliyle (18 mm top ayak, düz bacak) üretilmiş; "
+                        "gerçek robotta güvenli değil, çalıştırma")  # fmt: skip
     return problems
+
+
+# Simulation robot models whose sequences may run on the robot (2026-11-30:
+# CAD foot tip, curved femur/tibia). Older sequences assumed 18 mm ball feet.
+ROBOT_MODELS = ("meta1-cadfoot-bowedlinks-2026-11-30",)
 
 
 def send_frame(pool, angles, last):

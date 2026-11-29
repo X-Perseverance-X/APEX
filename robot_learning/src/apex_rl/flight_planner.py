@@ -57,6 +57,9 @@ class RobotModel:
     com_variants: list  # body-frame centre-of-mass positions that must all hold
     weight: float  # N
     chassis: np.ndarray = field(default_factory=lambda: CHASSIS_BOTTOM.copy())
+    # Height of the foot point (link end) above the tread when it stands;
+    # ``geom.radius`` stays the horizontal footprint. None: the same.
+    sole: float | None = None
 
     def mirrored(self) -> RobotModel:
         flip = np.array([-1.0, 1.0, 1.0])
@@ -66,6 +69,7 @@ class RobotModel:
             [c * flip for c in self.com_variants],
             self.weight,
             self.chassis * flip,
+            self.sole,
         )
 
 
@@ -89,8 +93,11 @@ class Stairs:
 
 class FlightPlanner:
     def __init__(self, stairs: Stairs, robot: RobotModel, *, log=print, com_inset=None,
-                 torque_use=None, two_pose=True):  # fmt: skip
+                 torque_use=None, two_pose=True, gather_cost=0.0):  # fmt: skip
         self.two_pose = two_pose
+        # Extra search cost of a state with all three pairs on one stair tread
+        # (cramped: six soles on 26 cm); floor and landing are exempt.
+        self.gather_cost = gather_cost
         self.margins = {}
         if com_inset is not None:
             self.margins["com_inset"] = com_inset
@@ -98,7 +105,8 @@ class FlightPlanner:
             self.margins["torque_use"] = torque_use
         self.s = stairs
         self.r = robot
-        self.R = robot.geom.radius
+        self.R = robot.geom.radius  # horizontal footprint of a sole
+        self.Rz = robot.geom.radius if robot.sole is None else robot.sole  # foot point height
         self.steps = stairs.steps
         self.log = log
         self.stand_cache = {}
@@ -113,7 +121,7 @@ class FlightPlanner:
 
     def foot(self, level, fi, side, pair):
         return np.array(
-            [self.x_of(level, FRACS[fi]), side * PAIR_Y[pair], self.s.height(level) + self.R - 0.0015]
+            [self.x_of(level, FRACS[fi]), side * PAIR_Y[pair], self.s.height(level) + self.Rz - 0.0015]
         )
 
     def feet_of(self, state, moved=None):
@@ -149,17 +157,27 @@ class FlightPlanner:
         return True
 
     def _edge_for(self, landing):
-        level = round((landing[2] - self.R + 0.0015) / self.s.rise)
+        level = round((landing[2] - self.Rz + 0.0015) / self.s.rise)
         return self.s.edge(level)
 
     # -------------------------------------------------------------- poses
-    def holds(self, feet, stance, swing=None):
-        """A pose (and swing) for a stance, or None. Returns a detail dict."""
+    def holds(self, feet, stance, swing=None, prefer=None):
+        """A pose (and swing) for a stance, or None. Returns a detail dict.
+
+        ``prefer=(body, pitch)``: try the poses nearest to it first (the body
+        then moves as little as possible), otherwise in grid order.
+        """
         centre = feet[stance].mean(axis=0)
         lateral = (0.0,) if swing is None else (0.0, 0.03, 0.06)
         side = 0.0 if swing is None else (-1.0 if swing[0] < 3 else 1.0)
-        for (bx, h, p), dy in itertools.product(POSE_GRID, lateral):
-            body = np.array([centre[0] + bx, -side * dy, centre[2] + h])
+        poses = [
+            (np.array([centre[0] + bx, -side * dy, centre[2] + h]), p)
+            for (bx, h, p), dy in itertools.product(POSE_GRID, lateral)
+        ]
+        if prefer is not None:
+            ref, ref_pitch = np.asarray(prefer[0], float), float(prefer[1])
+            poses.sort(key=lambda q: float(np.linalg.norm(q[0] - ref)) + 0.2 * abs(q[1] - ref_pitch))
+        for body, p in poses:
             if not self.chassis_clear(body, p):
                 continue
             if not self.stance_ok(feet, stance, body, p):
@@ -320,11 +338,20 @@ class FlightPlanner:
                         continue
                     yield new, pair, (nlv, nfi)
 
+    def state_cost(self, state):
+        levels = {lv for lv, _ in state}
+        if len(levels) == 1 and 1 <= next(iter(levels)) <= self.s.risers - 1:
+            return self.gather_cost
+        return 0.0
+
     @staticmethod
     def heuristic(state, goal):
         """Moves still needed: one per level a pair must climb (or one slide)."""
         if isinstance(goal, int):
             return sum(max(0, goal - lv) for lv, _ in state)
+        if isinstance(goal, frozenset):  # any of these states; levels to climb, per pair
+            low = [min(g[i][0] for g in goal) for i in range(3)]
+            return sum(max(0, m - lv) for (lv, _), m in zip(state, low))
         h = 0
         for (lv, fi), (glv, gfi) in zip(state, goal):
             if glv < lv or (glv == lv and gfi < fi):
@@ -336,6 +363,8 @@ class FlightPlanner:
     def reached(state, goal):
         if isinstance(goal, int):
             return all(lv >= goal for lv, _ in state)
+        if isinstance(goal, frozenset):
+            return tuple(state) in goal
         return tuple(state) == tuple(goal)
 
     def search(self, start, goal, *, budget_s=3600.0):
@@ -345,7 +374,9 @@ class FlightPlanner:
         """
         t0 = time.time()
         start = tuple(tuple(p) for p in start)
-        if not isinstance(goal, int):
+        if isinstance(goal, (set, frozenset)):
+            goal = frozenset(tuple(tuple(p) for p in g) for g in goal)
+        elif not isinstance(goal, int):
             goal = tuple(tuple(p) for p in goal)
         if self.stand(start) is None:
             raise ValueError("start state does not stand")
@@ -370,7 +401,7 @@ class FlightPlanner:
             for nxt, p, tgt in self.successors(state):
                 if nxt in parent:
                     continue
-                ng = g + 1
+                ng = g + 1 + self.state_cost(nxt)
                 h = self.heuristic(nxt, goal)
                 if h == math.inf:
                     continue

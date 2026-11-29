@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from apex_rl.ascent_planner import LegGeometry
-from apex_rl.flight16 import FLIGHT16, FLIGHT16_DOWN, FLIGHT16_UP, FlightEnv
+from apex_rl.flight16 import FLIGHT16, FLIGHT16_DOWN, FLIGHT16_UP, FOOT_FOOTPRINT_M, FlightEnv
 from apex_rl.flight_planner import FlightPlanner, RobotModel, Stairs, reverse_mirrored
 
 
@@ -31,7 +31,10 @@ def robot_model(env, com_shifts, torque_scale):
     variants = [com0 + np.array([s, 0.0, 0.0]) for s in com_shifts]
     torque = env._leg_force_range[:, 1].copy() * torque_scale
     weight = float(env.model.body_mass.sum() * abs(env.model.opt.gravity[2]))
-    return RobotModel(LegGeometry.from_env(env), torque, variants, weight)
+    geom = LegGeometry.from_env(env)
+    sole = geom.radius  # foot point above the tread (foot-tip capsule radius)
+    geom.radius = max(sole, FOOT_FOOTPRINT_M)  # horizontal clearances keep the old footprint
+    return RobotModel(geom, torque, variants, weight, sole=sole)
 
 
 def to_json(value):
@@ -62,6 +65,20 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--no-two-pose", action="store_true",
                    help="every leg move with one body pose (no hover while the body shifts)")
+    p.add_argument("--gait", choices=("spread", "gather"), default="spread",
+                   help="spread: the pairs stand on consecutive treads (front one tread "
+                        "above the middle, rear one below); gather: all six soles meet "
+                        "on each tread (the 2026-11-29 plan)")
+    p.add_argument("--gather-cost", type=float, default=3.0,
+                   help="spread gait: search cost of a state with all soles on one tread")
+    p.add_argument("--swing-knee-min-deg", type=float, default=None,
+                   help="a swinging (unloaded) knee may fold to this angle, deg "
+                        "(default: the stance limit, -146; command stop -149)")
+    p.add_argument("--swing-margin-deg", type=float, default=None,
+                   help="joint margin of a swinging leg, deg (default: the stance margin, 4)")
+    p.add_argument("--link-margin", type=float, default=None,
+                   help="clearance beyond the curved femur/tibia CAD surfaces, m "
+                        "(ascent_planner.LINK_MARGIN, default 0.006)")
     p.add_argument("--tibia-clearance", type=float, default=None,
                    help="tibia clearance to the steps, m (ascent_planner default 0.030)")
     a = p.parse_args()
@@ -72,13 +89,26 @@ def main():
     if a.direction == "down":
         robot = robot.mirrored()
     stairs = Stairs(FLIGHT16.rise_m, FLIGHT16.tread_m, FLIGHT16.risers, FLIGHT16.nosing_m)
+    import math
+
+    import apex_rl.ascent_planner as ascent_planner
+
+    if a.swing_knee_min_deg is not None:
+        ascent_planner.SWING_KNEE_MIN = math.radians(a.swing_knee_min_deg)
+    if a.swing_margin_deg is not None:
+        ascent_planner.SWING_JOINT_MARGIN = math.radians(a.swing_margin_deg)
+    if a.link_margin is not None:
+        import apex_rl.ascent_planner as ascent_planner
+
+        ascent_planner.LINK_MARGIN = a.link_margin
     if a.tibia_clearance is not None:
         import apex_rl.ascent_planner as ascent_planner
 
         ascent_planner.TIBIA_CLEARANCE = a.tibia_clearance
     planner = FlightPlanner(stairs, robot, log=lambda m: print(m, flush=True),
                             com_inset=a.com_inset, torque_use=a.torque_use,
-                            two_pose=not a.no_two_pose)  # fmt: skip
+                            two_pose=not a.no_two_pose,
+                            gather_cost=a.gather_cost if a.gait == "spread" else 0.0)  # fmt: skip
     start = tuple(tuple(int(v) for v in part.split(",")) for part in a.start.split(";"))
     t0 = time.time()
     n = a.goal_level
@@ -86,8 +116,17 @@ def main():
     last = ((n + 1, 4), (n, 4), (n, 0))
     chain_states, chain_moves = [start], []
     current = start
-    for k in range(1, n + 2):
-        goals = [last] if k == n + 1 else [tuple((k, t) for t in tpl) for tpl in templates]
+    spread = [(2, 2, 2), (1, 1, 1), (3, 3, 3), (2, 2, 1), (2, 1, 1), (3, 2, 2), (1, 2, 2),
+              (2, 3, 3), (3, 3, 2), (1, 1, 2)]  # fmt: skip
+    segments = n + 1 if a.gait == "gather" else n + 2
+    for k in range(1, segments + 1):
+        if k == segments:
+            goals = [last]
+        elif a.gait == "gather":
+            goals = [tuple((k, t) for t in tpl) for tpl in templates]
+        else:
+            # front pair on level k, middle one level lower, rear two lower
+            goals = [((k, fa), (k - 1, fb), (k - 2, fc)) for fa, fb, fc in spread]
         for goal in goals:
             if planner.stand(goal) is None:
                 continue
