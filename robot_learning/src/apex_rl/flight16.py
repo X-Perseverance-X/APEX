@@ -257,6 +257,17 @@ COURSES[f"{FLIGHT_TAG}-back-{FLIGHT16.risers}"] = FlightCourse(
     FLIGHT16.rise_m, FLIGHT16.risers, edge_x=BACK_EDGE_X, tread_m=FLIGHT16.tread_m,
     flight=FLIGHT16, goal_levels=FLIGHT16.risers, start_level=FLIGHT16.risers, **_FLAGS,
 )  # fmt: skip
+
+# Height curriculum (2026-12-03): the home flight's straight part (5 risers,
+# 27 cm treads, 2 cm nosing, 90 cm wide) at every rise from 8 to 22 cm, for the
+# continuous-gait climber (apex_rl.climb). Names: "stairs<cm>-up-5".
+STAIR_RISES_CM = tuple(range(8, 23))
+for _cm in STAIR_RISES_CM:
+    _f = StraightFlight(rise_m=_cm / 100.0, tread_m=0.27, risers=5, width_m=0.90, nosing_m=0.02)
+    COURSES[f"stairs{_cm}-up-5"] = FlightCourse(
+        _f.rise_m, _f.risers, edge_x=UP_EDGE_X, tread_m=_f.tread_m, flight=_f, goal_levels=_f.risers,
+        **_FLAGS,
+    )  # fmt: skip
 FLIGHT16_UP = f"{FLIGHT_TAG}-up-{FLIGHT16.risers}"
 FLIGHT16_DOWN = f"{FLIGHT_TAG}-down-{FLIGHT16.risers}"
 FLIGHT16_BACK = f"{FLIGHT_TAG}-back-{FLIGHT16.risers}"
