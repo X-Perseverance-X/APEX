@@ -169,6 +169,25 @@ def watch_stage(stage: Path, *, live: bool):
     model, initial = fleet_model(metadata["course"], lanes)
     data = mujoco.MjData(model)
     lane_states = data.qpos.reshape(lanes, -1)
+    stair_geoms = {}
+    try:
+        from .locomotion import COURSES
+
+        base_rise = float(COURSES[metadata["course"]].flight.rise_m)
+        for gid in range(model.ngeom):
+            name = model.geom(gid).name or ""
+            if not name.startswith("lane"):
+                continue
+            lane, _, rest = name[4:].partition("_")
+            for prefix in ("course_step_", "course_nosing_"):
+                if rest.startswith(prefix):
+                    k = int(rest[len(prefix):])
+                    stair_geoms.setdefault(int(lane), []).append((gid, k, float(model.geom_pos[gid, 2]), base_rise))
+            if rest.startswith("course_baluster_"):
+                k = (int(rest[len("course_baluster_"):]) - 1) // 2 + 1
+                stair_geoms.setdefault(int(lane), []).append((gid, k, float(model.geom_pos[gid, 2]), base_rise))
+    except Exception:
+        stair_geoms = {}
     lane_states[:] = initial
     offsets = np.arange(lanes) * LANE_SPACING
     lane_states[:, 1] += offsets
@@ -252,6 +271,9 @@ def watch_stage(stage: Path, *, live: bool):
                         i = int(worker)
                         lane_states[i] = row["pose"]
                         lane_states[i, 1] += offsets[i]
+                        if "rise_m" in row and stair_geoms:  # GPU runs: every lane its own riser
+                            for gid, k, z0, base_rise in stair_geoms.get(i, ()):
+                                model.geom_pos[gid, 2] = z0 + (row["rise_m"] - base_rise) * k
                     mujoco.mj_forward(model, data)
                     next_frame = now + 0.10
                 if follow and selected is not None:

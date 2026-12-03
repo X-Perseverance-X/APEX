@@ -33,6 +33,23 @@ import warp as wp
 
 import mujoco_warp as mjw
 
+@wp.kernel
+def _servo_kernel(cmd: wp.array2d(dtype=float), servo: wp.array2d(dtype=float), play: wp.array2d(dtype=float),
+                  rate_dt: wp.array(dtype=float), qadr: wp.array(dtype=int), qpos: wp.array2d(dtype=float),
+                  ctrl: wp.array2d(dtype=float)):  # fmt: skip
+    """One physics substep of the servo model: target-rate limit, then play (dead zone)."""
+    w, j = wp.tid()
+    s = servo[w, j]
+    d = rate_dt[j]
+    s = wp.max(wp.min(cmd[w, j], s + d), s - d)
+    servo[w, j] = s
+    q = qpos[w, qadr[j]]
+    e = s - q
+    b = play[w, j]
+    m = wp.max(wp.abs(e) - b, 0.0)
+    ctrl[w, j] = q + wp.sign(e) * m
+
+
 RISES = tuple(round(0.08 + 0.01 * i, 2) for i in range(15))  # 8 ... 22 cm
 MAX_RISE = 0.22
 LEG_JOINTS = ("coxa", "femur", "tibia") * 6
@@ -159,12 +176,19 @@ class GpuStairs:
         z = lambda *s: torch.zeros(*s, device=self.device)  # noqa: E731
         self.level = torch.full((N,), cfg.start_level, device=self.device, dtype=torch.long)
         self.rise = z(N)
-        self.play = z(N, 18)
         self.fw_angle = z(N, 18)  # firmware limiter state (deg)
         self.fw_vel = z(N, 18)
-        self.servo = z(N, 18)
         self.rate = torch.deg2rad(torch.tensor([230.0 if j != "femur" else 170.0 for j in LEG_JOINTS],
                                                device=self.device))  # fmt: skip
+        # servo state, command and play live in Warp arrays (the substep loop is a CUDA graph)
+        self.w_servo = wp.zeros((N, 18), dtype=float, device=self.wp_device)
+        self.w_cmd = wp.zeros((N, 18), dtype=float, device=self.wp_device)
+        self.w_play = wp.zeros((N, 18), dtype=float, device=self.wp_device)
+        self.w_rate = wp.array((self.rate * m.opt.timestep).cpu().numpy().astype(np.float32), dtype=float,
+                               device=self.wp_device)  # fmt: skip
+        self.w_qadr = wp.array(self.qadr.cpu().numpy().astype(np.int32), dtype=int, device=self.wp_device)
+        self.servo, self.cmd_t, self.play = T(self.w_servo), T(self.w_cmd), T(self.w_play)
+        self.graph = None
         self.switch = torch.zeros(N, 6, dtype=torch.bool, device=self.device)
         self.air = z(N, 6)
         self.last_action = z(N, 18)
@@ -270,15 +294,9 @@ class GpuStairs:
         action = action.clamp(-1.0, 1.0)
         target = (self.q_nom + c.action_scale * action).clamp(self.low, self.high)
         cmd = self._limiter(target)
-        dt_phys = self.mjm.opt.timestep
-        delta = self.rate * dt_phys
         x0 = self.qpos[:, 0].clone()
-        for _ in range(c.substeps):
-            self.servo = torch.maximum(torch.minimum(cmd, self.servo + delta), self.servo - delta)
-            q = self.qpos[:, self.qadr]
-            err = self.servo - q
-            self.ctrl[:, :18] = q + torch.sign(err) * torch.clamp(err.abs() - self.play, min=0.0)
-            mjw.step(self.wm, self.wd)
+        self.cmd_t.copy_(cmd)
+        self._substeps()
         self.t += c.control_dt
         obs, priv = self._observe()
         rew, done, info = self._reward_done(action, x0)
@@ -295,6 +313,34 @@ class GpuStairs:
         actor = self.obs_hist.flatten(1)
         critic = torch.cat([actor, priv], dim=1)
         return actor, critic, rew, done, info
+
+    def _substeps_body(self):
+        for _ in range(self.cfg.substeps):
+            wp.launch(_servo_kernel, dim=(self.N, 18), inputs=[self.w_cmd, self.w_servo, self.w_play, self.w_rate,
+                                                                 self.w_qadr, self.wd.qpos, self.wd.ctrl],
+                      device=self.wp_device)  # fmt: skip
+            mjw.step(self.wm, self.wd)
+
+    def _substeps(self):
+        if self.device.type != "cuda":
+            self._substeps_body()
+            return
+        torch.cuda.synchronize()
+        if self.graph is None:
+            try:
+                self._substeps_body()  # warm-up (kernel loading) before capture
+                wp.synchronize()
+                with wp.ScopedCapture(device=self.wp_device) as cap:
+                    self._substeps_body()
+                self.graph = cap.graph
+            except Exception as exc:  # capture not possible: plain launches
+                print(f"CUDA graph off: {exc}", flush=True)
+                self.graph = False
+        elif self.graph:
+            wp.capture_launch(self.graph)
+        else:
+            self._substeps_body()
+        wp.synchronize()
 
     # ------------------------------------------------------- observation
     def _gravity(self):
