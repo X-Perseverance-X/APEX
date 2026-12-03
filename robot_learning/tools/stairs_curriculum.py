@@ -78,11 +78,33 @@ def main():
                                 "--plan", str(plan), "--runs", str(d)], env=env, stdout=f,
                                stderr=subprocess.STDOUT)  # fmt: skip
         report = d / "train-up" / "report.json"
-        if r.returncode != 0 or not report.exists():
-            log(f"STOP at {cm} cm: training failed (see {d / 'train.log'})")
-            return 1
-        val = json.loads(report.read_text(encoding="utf-8")).get("validation", {}).get("up", {})
-        ok, n = int(val.get("successes", 0)), int(val.get("episodes", 0))
+        ok = n = 0
+        val = {}
+        if r.returncode == 0 and report.exists():
+            val = json.loads(report.read_text(encoding="utf-8")).get("validation", {}).get("up", {})
+            ok, n = int(val.get("successes", 0)), int(val.get("episodes", 0))
+        else:
+            log(f"{cm} cm: per-move training gave up (see {d / 'train.log'})")
+        if n == 0 or ok < a.pass_rate * n:
+            # fall back to the untuned sequence; keep whichever climbs better
+            log(f"{cm} cm: testing the untuned sequence on {a.validate} robots")
+            tmp = d / "sequence-untuned.json"
+            with (d / "untuned.log").open("w", encoding="utf-8") as f:
+                subprocess.run([py, str(TOOLS / "flight16_sequence.py"), "--variant", "up",
+                                "--episodes", str(a.validate), "--seed", str(700000 + cm),
+                                "--settle", "0.08", "--com-plan", "0.0", "0.01", "0.02",
+                                "--com-range", "0.0", "0.02", "--plan", str(plan), "--output", str(tmp)],
+                               env=env, stdout=f, stderr=subprocess.STDOUT)  # fmt: skip
+            res_file = tmp.with_suffix(".results.json")
+            if res_file.exists():
+                res = [x for x in json.loads(res_file.read_text(encoding="utf-8")) if x.get("seed") is not None]
+                u_ok = sum(1 for x in res if x["success"])
+                log(f"{cm} cm: untuned {u_ok}/{len(res)} vs tuned {ok}/{n}")
+                if u_ok > ok or n == 0:
+                    ok, n = u_ok, len(res)
+                    val = {"successes": ok, "episodes": n, "falls": sum(1 for x in res if x["fallen"]),
+                           "aborts": [x["abort"] for x in res if x.get("abort")], "source": "untuned"}  # fmt: skip
+                    (d / "sequence-up.json").write_bytes(tmp.read_bytes())
         seq = d / "sequence-up.json"
         minutes = None
         if seq.exists():

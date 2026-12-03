@@ -248,6 +248,8 @@ def main():
     p.add_argument("--probe", type=float, default=0.0,
                    help="foot-switch touchdown: probe this far below each planned tread, m (0 = open loop)")
     p.add_argument("--rise-err", type=float, default=None, help="per-riser height error range, m (default 0.004)")
+    p.add_argument("--com-range", type=float, nargs=2, default=None,
+                   help="randomised COM range of the test robots, m (default: FlightRandomization's)")
     p.add_argument("--plan", type=Path, default=None, help="plan file (default runs/flight16/plan-<variant>.json)")
     a = p.parse_args()
     params = SequenceParams(speed_deg_s=a.speed, crest_extra_m=a.crest_extra, press_m=a.press,
@@ -263,9 +265,11 @@ def main():
     runs = ([("nominal", None)] if a.nominal else []) + [("seed", a.seed + i) for i in range(a.episodes)]
     for kind, seed in runs:
         env = FlightEnv(COURSE[a.variant], randomize=kind == "seed")
+        import dataclasses as _dc
         if a.rise_err is not None:
-            import dataclasses as _dc
             env.randomization = _dc.replace(env.randomization, rise_m=a.rise_err)
+        if a.com_range is not None:
+            env.randomization = _dc.replace(env.randomization, com_forward_m=tuple(a.com_range))
         env.reset(seed=seed or 0)
         t1 = time.time()
         m = run_sequence(env, frames, goal_level=GOAL[a.variant])

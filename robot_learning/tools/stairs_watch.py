@@ -42,6 +42,10 @@ def main():
     env = dict(os.environ, APEX_FLIGHT=str(cm), APEX_HW="2026-12", APEX_LIMITER=os.environ.get("APEX_LIMITER", "180,900"))
     print(f"{cm} cm", flush=True)
     if a.one:
+        if not (d / "sequence-up.json").exists():
+            print(f"{cm} cm henüz bitmedi (sequence-up.json yok). Canlı izlemek için: stairs_watch.py --cm {cm}",
+                  flush=True)  # fmt: skip
+            return 1
         cmd = [sys.executable, str(ROOT / "tools" / "flight16_replay.py"), str(d / "sequence-up.json"),
                "--com", "0.01", "--speed", "1"]  # fmt: skip
     else:
