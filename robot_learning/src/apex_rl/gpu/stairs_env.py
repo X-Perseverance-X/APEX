@@ -50,7 +50,7 @@ def _servo_kernel(cmd: wp.array2d(dtype=float), servo: wp.array2d(dtype=float), 
     ctrl[w, j] = q + wp.sign(e) * m
 
 
-RISES = tuple(round(0.08 + 0.01 * i, 2) for i in range(15))  # 8 ... 22 cm
+RISES = tuple(round(0.01 * i, 2) for i in range(23))  # 0 (flat: learn to walk) ... 22 cm
 MAX_RISE = 0.22
 LEG_JOINTS = ("coxa", "femur", "tibia") * 6
 HEAD_POINTS = ((0.213, 0.0, 0.05), (0.2145, 0.0, 0.064), (0.235, 0.0, 0.03))  # camera, ToF, head lip
@@ -65,7 +65,7 @@ class EnvConfig:
     action_scale: float = 0.6  # rad around STAND
     limiter_speed: float = 180.0  # deg/s (firmware MANUAL limiter, raised)
     limiter_accel: float = 900.0
-    start_level: int = 2  # index into RISES (10 cm)
+    start_level: int = 0  # index into RISES (flat floor: learn to walk first)
     max_level: int = len(RISES) - 1
     v_target: float = 0.30  # m/s up the flight that earns the full progress reward
     history: int = 3
@@ -127,6 +127,11 @@ class GpuStairs:
         chassis = set(env._chassis_geoms)
         solid = [i for i, n in enumerate(names) if n.startswith(("course_step", "course_nosing", "course_wall",
                                                                   "course_baluster")) or n == "floor"]  # fmt: skip
+        stairs = [i for i, n in enumerate(names) if n.startswith(("course_step", "course_nosing", "course_wall",
+                                                                   "course_baluster"))]  # fmt: skip
+        self.is_stair = torch.zeros(m.ngeom, dtype=torch.bool, device=self.device)
+        self.is_stair[stairs] = True
+        self.tof_adr = sadr["forward_tof"][0]
         self.is_chassis = torch.zeros(m.ngeom, dtype=torch.bool, device=self.device)
         self.is_chassis[list(chassis)] = True
         self.is_solid = torch.zeros(m.ngeom, dtype=torch.bool, device=self.device)
@@ -307,7 +312,6 @@ class GpuStairs:
         if ids.numel():
             self._curriculum(ids, info)
             self._reset_worlds(ids)
-            mjw.forward(self.wm, self.wd)
             o2, _ = self._observe()
             self.obs_hist[ids] = o2[ids].unsqueeze(1).repeat(1, c.history, 1)
         actor = self.obs_hist.flatten(1)
@@ -367,6 +371,7 @@ class GpuStairs:
             cmd,
             self.last_action,
             (self.rise / 0.2).unsqueeze(1),
+            (self.sens[:, self.tof_adr : self.tof_adr + 1].clamp(-1.0, 2.0)),
             torch.stack([torch.sin(phase), torch.cos(phase)], dim=1),
         ], dim=1)  # fmt: skip
         qv = self.qvel
@@ -383,14 +388,19 @@ class GpuStairs:
         n = min(n, self.con_geom.shape[0])
         if n == 0:
             z = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+            self.belly = z
             return z, torch.zeros(self.N, device=self.device)
         g = self.con_geom[:n].long()
         w = self.con_world[:n].long()
         g1, g2 = g[:, 0].clamp(min=0), g[:, 1].clamp(min=0)
-        chassis = (self.is_chassis[g1] & self.is_solid[g2]) | (self.is_chassis[g2] & self.is_solid[g1])
+        chassis = (self.is_chassis[g1] & self.is_stair[g2]) | (self.is_chassis[g2] & self.is_stair[g1])
+        belly = (self.is_chassis[g1] & ~self.is_stair[g2] & self.is_solid[g2]) | (
+            self.is_chassis[g2] & ~self.is_stair[g1] & self.is_solid[g1])
         shin = (self.is_link[g1] & self.is_solid[g2]) | (self.is_link[g2] & self.is_solid[g1])
         hit = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         hit[w[chassis]] = True
+        self.belly = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        self.belly[w[belly]] = True
         shins = torch.zeros(self.N, device=self.device)
         shins.index_add_(0, w[shin], torch.ones_like(w[shin], dtype=torch.float32))
         return hit, shins
@@ -430,19 +440,20 @@ class GpuStairs:
             - 0.5 * tilt.pow(2)
             - 0.02 * (self.qvel[:, 3:6].pow(2).sum(1))
             - 0.002 * torques.pow(2).sum(1)
-            - 0.05 * (action - self.last_action).pow(2).sum(1)
+            - 0.005 * (action - self.last_action).pow(2).sum(1)
+            - 1.0 * self.belly.float()
             - 0.1 * shins.clamp(max=5)
         )  # fmt: skip
         self.best_x = torch.maximum(self.best_x, x)
         self.z_prev = zb.clone()
         success = (x > self.goal_x) & (self.qpos[:, 2] > 5 * self.rise)
         fall = (tilt > math.radians(50)) | (zb < 0.04) | ~torch.isfinite(self.qpos).all(1)
-        fail = fall | hit | (gap < 0.015)
+        fail = fall | hit | (gap < 0.01)
         timeout = self.t >= c.episode_s
         r = r + 20.0 * success.float() - 10.0 * fail.float()
         done = success | fail | timeout
         progress = ((self.best_x - self.qpos0[0]) / (self.goal_x - float(self.qpos0[0]))).clamp(0, 1)
-        info = {"success": success, "fall": fall, "hit": hit | (gap < 0.015), "timeout": timeout,
+        info = {"success": success, "fall": fall, "hit": hit | (gap < 0.01), "timeout": timeout,
                 "progress": progress, "vx": vx, "rise": self.rise.clone(), "time": self.t.clone()}  # fmt: skip
         return r, done, info
 

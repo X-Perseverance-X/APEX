@@ -123,7 +123,7 @@ def read_records(path: Path):
 
 
 def fleet_model(course: str, lanes: int):
-    if course.startswith("flight"):
+    if course.startswith(("flight", "stairs")):
         # The stair courses have their own robot (switch feet, slab links); the
         # shared model would show 18 mm balls on the wrong tibia (2026-12-03).
         from .flight16 import FlightEnv
