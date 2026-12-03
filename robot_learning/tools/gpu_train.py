@@ -10,6 +10,7 @@ Output in runs/gpu/<run>/: model.pt (latest), best.pt, log.jsonl, live/.
 """
 
 import argparse
+from dataclasses import fields
 import json
 import math
 import sys
@@ -70,6 +71,23 @@ class ActorCritic(nn.Module):
         return self.critic(self.critic_norm(cobs)).squeeze(-1)
 
 
+def levels_for_worlds(levels, nworld, max_level, device):
+    levels = torch.as_tensor(levels, dtype=torch.long, device=device).flatten()
+    if levels.numel() == 1:
+        return levels.clamp(0, max_level).expand(nworld)
+    if levels.numel() != nworld:
+        indices = (torch.arange(nworld, device=device, dtype=torch.long) * 2 + 1)
+        indices = indices * levels.numel() // (2 * nworld)
+        levels = levels.sort().values[indices]
+    return levels.clamp(0, max_level)
+
+
+def save_checkpoint(checkpoint, path):
+    pending = path.with_suffix(".tmp")
+    torch.save(checkpoint, pending)
+    pending.replace(path)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--nworld", type=int, default=1024)
@@ -88,27 +106,48 @@ def main():
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--run", default=time.strftime("%Y%m%d-%H%M"))
     p.add_argument("--watch", type=int, default=64, help="worlds written to the live view")
-    p.add_argument("--max-level", type=int, choices=range(len(RISES)), default=len(RISES) - 1)
+    p.add_argument("--max-level", type=int, choices=range(len(RISES)))
+    p.add_argument("--gpu-yield-ms", type=float, default=0.0,
+                   help="idle time after each rollout step and PPO minibatch on a shared desktop")
     a = p.parse_args()
     out = ROOT / "runs" / "gpu" / a.run
     if out.exists() and any(out.iterdir()):
         p.error(f"run already exists: {out}; choose a fresh --run name")
     if not 0 <= a.watch <= a.nworld or a.nworld <= 0:
         p.error("--watch must be between 0 and --nworld")
+    if not math.isfinite(a.gpu_yield_ms) or a.gpu_yield_ms < 0:
+        p.error("--gpu-yield-ms must be finite and nonnegative")
     (out / "live").mkdir(parents=True, exist_ok=True)
     print(f"device {a.device}, {a.nworld} robots, limiter {a.limiter} deg/s -> {out}", flush=True)
 
-    cfg = EnvConfig(nworld=a.nworld, limiter_speed=a.limiter, limiter_accel=5 * a.limiter,
-                    max_level=a.max_level)
+    checkpoint = torch.load(a.resume, map_location="cpu", weights_only=True) if a.resume else None
+    settings = {}
+    if checkpoint is not None:
+        saved = checkpoint.get("cfg", {})
+        settings = {field.name: saved[field.name] for field in fields(EnvConfig) if field.name in saved}
+        settings.setdefault("flat_goal_m", None)
+    else:
+        settings.update(limiter_speed=a.limiter, limiter_accel=5 * a.limiter)
+    settings["nworld"] = a.nworld
+    if a.max_level is not None:
+        settings["max_level"] = a.max_level
+    cfg = EnvConfig(**settings)
     env = GpuStairs(cfg, device=a.device)
+    first_iteration = 0
+    if checkpoint is not None:
+        env.level.copy_(levels_for_worlds(checkpoint.get("level", cfg.start_level), a.nworld,
+                                           cfg.max_level, env.device))
+        first_iteration = checkpoint.get("iter", -1) + 1
+        print(f"Resuming from iteration {first_iteration - 1}, {a.nworld} worlds", flush=True)
     obs, cobs = env.reset_all()
     dev = env.device
     net = ActorCritic(obs.shape[1], cobs.shape[1]).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
-    if a.resume:
-        ck = torch.load(a.resume, map_location=dev)
-        net.load_state_dict(ck["net"])
-        env.level[:] = ck.get("level", cfg.start_level)
+    if checkpoint is not None:
+        net.load_state_dict(checkpoint["net"])
+        if "optimizer" in checkpoint:
+            opt.load_state_dict(checkpoint["optimizer"])
+    idle_seconds = a.gpu_yield_ms / 1000.0 if dev.type == "cuda" else 0.0
     live = out / "live"
     (live / "manifest.json").write_text(json.dumps({"course": "open22-up-5", "envs": a.watch,
                                                     "kind": "gpu-ppo", "started": time.strftime("%Y-%m-%d %H:%M:%S")}))  # fmt: skip
@@ -119,7 +158,7 @@ def main():
     rises = torch.tensor(RISES, device=dev)
     best = -1e9
     T, N = a.steps, a.nworld
-    for it in range(a.iters):
+    for it in range(first_iteration, first_iteration + a.iters):
         t0 = time.time()
         buf_o = torch.zeros(T, N, obs.shape[1], device=dev)
         buf_c = torch.zeros(T, N, cobs.shape[1], device=dev)
@@ -164,6 +203,9 @@ def main():
                                      "progress_m": distance, "touchdowns": 0,
                                      "rise_m": rise, "gait": f"{100 * rise:.0f} cm"}
                     tracks.write(json.dumps({"workers": w}) + "\n")
+                if idle_seconds:
+                    torch.cuda.synchronize(dev)
+                    time.sleep(idle_seconds)
             last_v = net.value(cobs)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -201,6 +243,8 @@ def main():
                 with torch.no_grad():
                     kl = (flp[ix] - lp).mean().item()
                     kl_mean = 0.9 * kl_mean + 0.1 * kl
+                if idle_seconds:
+                    time.sleep(idle_seconds)
         for g in opt.param_groups:  # adaptive learning rate on KL
             if kl_mean > 2 * a.kl:
                 g["lr"] = max(1e-5, g["lr"] / 1.5)
@@ -224,14 +268,15 @@ def main():
         tracks.flush()
         (live / "iterations.jsonl").open("a").write(json.dumps({"iteration": it, "transitions": (it + 1) * T * N,
                                                                 "transitions_s": row["steps_s"]}) + "\n")  # fmt: skip
-        ck = {"net": net.state_dict(), "level": env.level.cpu(), "cfg": cfg.__dict__, "iter": it,
+        ck = {"net": net.state_dict(), "optimizer": opt.state_dict(),
+              "level": env.level.cpu(), "cfg": cfg.__dict__, "iter": it,
               "n_actor": obs.shape[1], "n_critic": cobs.shape[1]}  # fmt: skip
-        if it % 20 == 0 or it == a.iters - 1:
-            torch.save(ck, out / "model.pt")
+        if it % 10 == 0 or it == first_iteration + a.iters - 1:
+            save_checkpoint(ck, out / "model.pt")
         score = row["success"] * float(lv.mean())
         if score > best and row["success"] > 0:
             best = score
-            torch.save(ck, out / "best.pt")
+            save_checkpoint(ck, out / "best.pt")
     return 0
 
 

@@ -73,7 +73,7 @@ class EnvConfig:
     start_level: int = 0  # index into RISES (flat floor: learn to walk first)
     max_level: int = len(RISES) - 1
     v_target: float = 0.25  # m/s (tripod reference walks ~0.2-0.24 m/s on flat ground)
-    flat_goal_m: float = 1.0  # complete a sustained walk before entering 1 cm
+    flat_goal_m: float | None = 1.0  # None preserves the older full-course flat goal
     history: int = 3
     com_range: tuple = (0.0, 0.02)
     mass_range: tuple = (0.9, 1.1)
@@ -507,8 +507,9 @@ class GpuStairs:
         self.z_prev = zb.clone()
         fall = (tilt > math.radians(50)) | (zb < 0.04) | ~torch.isfinite(self.qpos).all(1)
         fail = fall | hit | (gap < 0.01)
-        flat = self.level == 0
-        goal_x = torch.where(flat, self.qpos0[0] + c.flat_goal_m, self.goal_x)
+        goal_x = self.goal_x
+        if c.flat_goal_m is not None:
+            goal_x = torch.where(self.level == 0, self.qpos0[0] + c.flat_goal_m, self.goal_x)
         success = (x > goal_x) & (zb > 5 * self.rise) & ~fail
         timeout = (self.t >= c.episode_s) & ~success & ~fail
         r = r + 20.0 * success.float() - 10.0 * fail.float()
