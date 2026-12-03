@@ -296,6 +296,71 @@ FOOT_TIP_Y_M = (-0.0117, 0.0279)  # left legs; right legs use the negatives, swa
 # nosings and risers); the blade reaches up to ~3 cm behind the link end.
 FOOT_FOOTPRINT_M = 0.018
 
+# 2026-12-02 switch foot (as printed and fitted): a box housing clamped on the
+# tibia tip by the old tip screw, a 2.5 mm piston with a micro switch, a Ø29
+# adapter and a Ø32 x 32 mm silicone chair cap. Tibia frame (right legs; left
+# legs mirror y): the tip hole is at x = HOLE_X_M, the piston axis runs along
+# +x through y = -FOOT_Y_OFF_M, z = 0; the cap bottom is 61 mm past the hole.
+FOOT_CADTIP = "cadtip-2026-11-30"
+FOOT_SWITCHCAP = "switchcap-2026-12-02"
+HOLE_X_M = 0.1679
+CAP_R_M = 0.016                    # silicone cap outer radius
+CAP_HALF_M = 0.016                 # cap modelled as a Ø32 x 32 mm cylinder
+CAP_BOTTOM_FROM_HOLE_M = 0.061
+CAP_FOOT_X_M = HOLE_X_M + CAP_BOTTOM_FROM_HOLE_M - CAP_R_M   # foot point: 0.2129
+FOOT_Y_OFF_M = 0.007575            # gap centre of the two tibia plates
+HOUSING_X_M = (HOLE_X_M, HOLE_X_M + 0.024)     # box incl. cover, from the hole
+HOUSING_HALF_M = (0.0236, 0.0128)              # along the knee axis, in the leg plane
+BOSS_X_M = (HOLE_X_M + 0.024, HOLE_X_M + 0.031)  # guide boss + piston, Ø20
+BOSS_R_M = 0.010
+HOUSING_MASS_KG = 0.037            # housing, cover, piston, springs, switch, screws
+CAP_MASS_KG = 0.018                # adapter + silicone cap
+SWITCH_ON_N = 1.8                  # axial force that closes the switch (springs + lever)
+SWITCH_OFF_N = 1.0                 # opens again below this (spring preload ~0.6 N)
+CAP_FOOTPRINT_M = CAP_R_M + FOOT_Y_OFF_M + 0.004  # horizontal clearance around a cap
+TIBIA_LINK_M = 0.16841             # contract tibia length (mass capsule, firmware IK)
+
+
+def switch_foot_contacts(xml: str) -> str:
+    """Each ``*_foot_geom`` becomes the Ø32 x 32 mm silicone cap (sole).
+
+    The foot body sits at CAP_FOOT_X_M (``links_m.tibia`` of this
+    environment); the tibia's own mass capsule keeps the contract length.
+    """
+    root = ET.fromstring(xml)
+    for geom in root.iter("geom"):
+        name = geom.get("name", "")
+        if name.endswith("_foot_geom"):
+            cy = FOOT_Y_OFF_M if name.startswith("l") else -FOOT_Y_OFF_M
+            geom.set("type", "cylinder")
+            geom.set("size", f"{CAP_R_M:.6g}")
+            geom.set("fromto", f"{-CAP_HALF_M:.6g} {cy:.6g} 0 {CAP_HALF_M:.6g} {cy:.6g} 0")
+            geom.set("mass", f"{CAP_MASS_KG:.6g}")
+            geom.set("rgba", "0.95 0.95 0.93 1")
+            geom.attrib.pop("pos", None)
+        elif name.endswith("_tibia_link"):
+            geom.set("fromto", f"0 0 0 {TIBIA_LINK_M:.9g} 0 0")
+    for site in root.iter("site"):
+        if site.get("name", "").endswith("_foot_site"):
+            site.set("size", "0.024")
+    return ET.tostring(root, encoding="unicode")
+
+
+def housing_points(leg: str, step_m: float = 0.004) -> np.ndarray:
+    """Tibia-frame points on the switch housing and guide boss (link clearance)."""
+    cy = FOOT_Y_OFF_M if leg[0] == "L" else -FOOT_Y_OFF_M
+    hw, hz = HOUSING_HALF_M
+    pts = []
+    for x in np.arange(HOUSING_X_M[0], BOSS_X_M[1] + 1e-9, step_m):
+        if x <= HOUSING_X_M[1] + 1e-9:
+            for y in (cy - hw, cy + hw):
+                for z in (-hz, hz):
+                    pts.append((x, y, z))
+        else:
+            for t in np.linspace(0, 2 * np.pi, 12, endpoint=False):
+                pts.append((x, cy + BOSS_R_M * np.cos(t), BOSS_R_M * np.sin(t)))
+    return np.array(pts)
+
 
 def foot_tip_contacts(xml: str) -> str:
     """Replace each ``*_foot_geom`` ball by the foot-tip capsule."""
@@ -363,7 +428,7 @@ def _mesh_slabs(model, geom_name, x_max=None):
     return out
 
 
-def link_profiles(model, step_m=0.01, tibia_x_max=None):
+def link_profiles(model, step_m=0.01, tibia_x_max=None, housing=False):
     """Curved femur/tibia profiles for ``ascent_planner.links_clearance``.
 
     Per leg (LEG_ORDER) and link, every ``step_m`` along the link: the slab's
@@ -383,6 +448,8 @@ def link_profiles(model, step_m=0.01, tibia_x_max=None):
             rot = np.zeros(9)
             mujoco.mju_quat2Mat(rot, model.geom_quat[g])
             pts = model.mesh_vert[start : start + count] @ rot.reshape(3, 3).T + model.geom_pos[g]
+            if housing and link == "tibia":
+                pts = np.vstack((pts, housing_points(leg)))
             hi = pts[:, 0].max() if (link == "femur" or tibia_x_max is None) else tibia_x_max
             prof = []
             for x in np.arange(max(pts[:, 0].min(), 0.0), hi + 1e-9, step_m):
@@ -397,7 +464,7 @@ def link_profiles(model, step_m=0.01, tibia_x_max=None):
     return out
 
 
-def link_slab_contacts(xml: str, terrain_names) -> str:
+def link_slab_contacts(xml: str, terrain_names, foot: str = FOOT_CADTIP) -> str:
     """Leg link collision as slab boxes (see above), soles unchanged.
 
     Contact selection by bits (no explicit pairs, so the broad phase prunes):
@@ -417,9 +484,11 @@ def link_slab_contacts(xml: str, terrain_names) -> str:
         prefix = leg.lower()
         own = _POSITION_BIT[leg[1]]
         other = sum(_POSITION_BIT.values()) - own
-        for link, x_max in (("femur", None), ("tibia", TIBIA_TIP_X_M)):
+        switch = foot == FOOT_SWITCHCAP
+        tip_x = None if switch else TIBIA_TIP_X_M
+        for link, x_max in (("femur", None), ("tibia", tip_x)):
             for k, (centre, half) in enumerate(_mesh_slabs(model, f"{prefix}_{link}_cad", x_max)):
-                sole = link == "tibia" and centre[0] - half[0] >= SOLE_X_M - 1e-6
+                sole = (not switch) and link == "tibia" and centre[0] - half[0] >= SOLE_X_M - 1e-6
                 ET.SubElement(
                     bodies[f"{prefix}_{link}"], "geom",
                     name=f"{prefix}_{link}_{'sole' if sole else 'box'}{k}", type="box",
@@ -427,15 +496,28 @@ def link_slab_contacts(xml: str, terrain_names) -> str:
                     contype=str(2 | own), conaffinity=str(other), priority="1",
                     friction=LINK_FRICTION, condim="3", solref="0.009 1", margin="0.001",
                 )  # fmt: skip
+        if switch:
+            cy = FOOT_Y_OFF_M if prefix[0] == "l" else -FOOT_Y_OFF_M
+            hx = 0.5 * (HOUSING_X_M[1] - HOUSING_X_M[0])
+            common = dict(contype=str(2 | own), conaffinity=str(other), priority="1",
+                          friction=LINK_FRICTION, condim="3", solref="0.009 1", margin="0.001",
+                          group="1", rgba="0.93 0.42 0.10 1")  # fmt: skip
+            ET.SubElement(bodies[f"{prefix}_tibia"], "geom", name=f"{prefix}_tibia_housing", type="box",
+                          pos=fmt([HOUSING_X_M[0] + hx, cy, 0.0]),
+                          size=fmt([hx, HOUSING_HALF_M[0], HOUSING_HALF_M[1]]),
+                          mass=f"{HOUSING_MASS_KG:.6g}", **common)  # fmt: skip
+            ET.SubElement(bodies[f"{prefix}_tibia"], "geom", name=f"{prefix}_tibia_boss", type="cylinder",
+                          fromto=fmt([BOSS_X_M[0], cy, 0.0, BOSS_X_M[1], cy, 0.0]),
+                          size=f"{BOSS_R_M:.6g}", density="0", **common)  # fmt: skip
         coxa = geoms[f"{prefix}_coxa_cad"]
         coxa.set("contype", str(2 | own))
         coxa.set("conaffinity", str(other))
         coxa.set("priority", "1")
         coxa.set("friction", LINK_FRICTION)
         coxa.set("margin", "0.001")
-        foot = geoms[f"{prefix}_foot_geom"]
-        foot.set("contype", str(1 | own))
-        foot.set("conaffinity", str(1 | other))
+        sole_geom = geoms[f"{prefix}_foot_geom"]
+        sole_geom.set("contype", str(1 | own))
+        sole_geom.set("conaffinity", str(1 | other))
     return ET.tostring(root, encoding="unicode")
 
 
@@ -444,7 +526,11 @@ class FlightEnv(LocomotionEnv):
 
     def __init__(self, course: str, *, randomize: bool = True,
                  randomization: FlightRandomization | None = None,
-                 com_forward_m: float | None = None, supply_v: float | None = None):  # fmt: skip
+                 com_forward_m: float | None = None, supply_v: float | None = None,
+                 foot: str = FOOT_SWITCHCAP):  # fmt: skip
+        if foot not in (FOOT_CADTIP, FOOT_SWITCHCAP):
+            raise ValueError(f"unknown foot model {foot!r}")
+        self.foot = foot
         self.randomization = randomization or FlightRandomization()
         self.fixed_com = com_forward_m
         self.fixed_supply_v = supply_v
@@ -456,16 +542,65 @@ class FlightEnv(LocomotionEnv):
         self._nominal_geom_size = self.model.geom_size.copy()
         self._sole_ids = [g for g in range(self.model.ngeom)
                           if is_sole_geom(self.model.geom(g).name)]  # fmt: skip
+        from .contract import LEG_ORDER
+
+        self._foot_gid = np.array([self.model.geom(f"{leg.lower()}_foot_geom").id for leg in LEG_ORDER])
+        self._foot_bid = np.array([self.model.body(f"{leg.lower()}_foot").id for leg in LEG_ORDER])
+        self._switch = np.zeros(6, bool)
+        # cap centre off the leg plane along the knee axis (LegGeometry.ik)
+        self.foot_lateral_m = (
+            np.array([FOOT_Y_OFF_M if leg[0] == "L" else -FOOT_Y_OFF_M for leg in LEG_ORDER])
+            if foot == FOOT_SWITCHCAP else None
+        )
         self.sample = {}
 
     def _model_xml(self) -> str:
         # The real foot is the printed tibia tip under thin silicone, not the
         # 18 mm ball of the shared model (that ball held the tip ~11 mm above
         # the tread). Only this environment changes; meta1.json is untouched.
+        foot = getattr(self, "foot", FOOT_SWITCHCAP)
+        if foot == FOOT_SWITCHCAP:
+            # The silicone cap is the foot: the IK foot point is the cap centre,
+            # CAP_R_M above its bottom (an upright tibia stands on the bottom).
+            links = {**self.config["links_m"], "tibia": CAP_FOOT_X_M}
+            self.config = {**self.config, "foot_radius_m": CAP_R_M, "links_m": links}
+            xml = apply_knee_stops(self.course.scene(self.config))
+            xml = switch_foot_contacts(xml)
+            return link_slab_contacts(xml, self.course.terrain_names, foot)
         self.config = {**self.config, "foot_radius_m": FOOT_TIP_RADIUS_M}
         xml = apply_knee_stops(self.course.scene(self.config))
         xml = foot_tip_contacts(xml)
         return link_slab_contacts(xml, self.course.terrain_names)
+
+    @property
+    def footprint_m(self) -> float:
+        """Horizontal clearance the planner keeps around a sole."""
+        return CAP_FOOTPRINT_M if self.foot == FOOT_SWITCHCAP else FOOT_FOOTPRINT_M
+
+    def foot_axial_force(self) -> np.ndarray:
+        """Per leg (LEG_ORDER): contact force on the foot along the piston axis
+        (toward the knee, N), what the switch springs feel."""
+        m, d = self.model, self.data
+        out = np.zeros(6)
+        f6 = np.zeros(6)
+        for i in range(d.ncon):
+            c = d.contact[i]
+            for g, sign in ((c.geom2, 1.0), (c.geom1, -1.0)):
+                hit = np.nonzero(self._foot_gid == g)[0]
+                if not len(hit):
+                    continue
+                mujoco.mj_contactForce(m, d, i, f6)
+                world = sign * (c.frame.reshape(3, 3).T @ f6[:3])
+                leg = int(hit[0])
+                axis = d.xmat[self._foot_bid[leg]].reshape(3, 3)[:, 0]
+                out[leg] += -float(world @ axis)
+        return out
+
+    def foot_switches(self) -> np.ndarray:
+        """Micro switch state per leg with the spring hysteresis (True = on ground)."""
+        f = self.foot_axial_force()
+        self._switch = np.where(self._switch, f > SWITCH_OFF_N, f > SWITCH_ON_N)
+        return self._switch.copy()
 
     def _observation(self) -> np.ndarray:
         return Meta1Env._observation(self)
@@ -475,6 +610,17 @@ class FlightEnv(LocomotionEnv):
         """Per leg (LEG_ORDER): tibia-frame CAD vertices of the foot region
         (x >= SOLE_X_M; ~1 mm of silicone lies over them) and points on the
         foot capsule surface, for placing the region's lowest point on a tread."""
+        if getattr(self, "_tip_points", None) is None and self.foot == FOOT_SWITCHCAP:
+            from .contract import LEG_ORDER
+
+            ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+            out = []
+            for leg in LEG_ORDER:
+                cy = FOOT_Y_OFF_M if leg[0] == "L" else -FOOT_Y_OFF_M
+                rim = lambda x: np.array([(x, cy + CAP_R_M * np.cos(t), CAP_R_M * np.sin(t)) for t in ang])
+                # bottom rim (1 mm silicone inset applied by the builder) and top rim
+                out.append((rim(CAP_FOOT_X_M + CAP_HALF_M), rim(CAP_FOOT_X_M - CAP_HALF_M)))
+            self._tip_points = out
         if getattr(self, "_tip_points", None) is None:
             from .contract import LEG_ORDER
 
@@ -501,7 +647,10 @@ class FlightEnv(LocomotionEnv):
     def link_profiles(self):
         """Curved femur/tibia profiles for the planner's link clearance checks."""
         if getattr(self, "_link_profiles", None) is None:
-            self._link_profiles = link_profiles(self.model, tibia_x_max=TIBIA_PROFILE_X_MAX_M)
+            if self.foot == FOOT_SWITCHCAP:
+                self._link_profiles = link_profiles(self.model, tibia_x_max=BOSS_X_M[1], housing=True)
+            else:
+                self._link_profiles = link_profiles(self.model, tibia_x_max=TIBIA_PROFILE_X_MAX_M)
         return self._link_profiles
 
     @property
@@ -596,5 +745,6 @@ class FlightEnv(LocomotionEnv):
         sample.update(start_dx_m=round(dx, 4), start_dy_m=round(dy, 4),
                       start_yaw_deg=round(math.degrees(yaw), 2))  # fmt: skip
         mujoco.mj_forward(self.model, self.data)
+        self._switch[:] = False
         self.sample = sample
         return self._observation(), info | {"sample": sample}

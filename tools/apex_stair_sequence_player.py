@@ -122,6 +122,10 @@ def preflight(seq: dict) -> list[str]:
     except (URLError, OSError) as error:
         return [f"USB köprüsüne ulaşılamadı: {error}"]
     problems += check_ready(data, {MODE_IDLE})
+    if seq.get("_use_contacts", True):
+        problem = contacts_problem(data)
+        if problem:
+            problems.append(f"STAND'de {problem} (switch kabloları/bağlantı?)")
     spine = data.get("spine") or {}
     if spine.get("spine_state") != "STAND":
         problems.append(f"omurilik durumu {spine.get('spine_state')} (STAND olmalı)")
@@ -149,14 +153,65 @@ def preflight(seq: dict) -> list[str]:
     if seq.get("firmware") != FIRMWARE:
         problems.append(f"sekans {seq.get('firmware')} için üretilmiş")
     if seq.get("robot_model") not in ROBOT_MODELS:
-        problems.append("sekans eski simülasyon modeliyle (18 mm top ayak, düz bacak) üretilmiş; "
-                        "gerçek robotta güvenli değil, çalıştırma")  # fmt: skip
+        problems.append("sekans eski simülasyon modeliyle (switch'li silikon ayaklardan önceki ayak) "
+                        "üretilmiş; bacak boyu farklı, çalıştırma")  # fmt: skip
     return problems
 
 
-# Simulation robot models whose sequences may run on the robot (2026-11-30:
-# CAD foot tip, curved femur/tibia). Older sequences assumed 18 mm ball feet.
-ROBOT_MODELS = ("meta1-cadfoot-bowedlinks-2026-11-30",)
+def contacts_problem(data: dict) -> str | None:
+    """None when all six foot switches report contact, else what is wrong."""
+    foot = data.get("foot")
+    age = data.get("foot_age_s")
+    if not foot or age is None or age > 0.5:
+        return "ayak switch verisi gelmiyor (@FOOT1)"
+    off = [LEGS[i] for i, on in enumerate(foot.get("contacts", [])) if not on]
+    return f"ayak teması yok: {', '.join(off)}" if off else None
+
+
+class SwitchGuard:
+    """Same rule as the simulation's ``flight_sequence.SwitchGuard``.
+
+    A leg that lifts (``NN LEG adım|kaldır``) must close its switch at least
+    once after it lands; when a body shift (``gövde``) ends, and at the end,
+    every leg standing on the stairs must have done so, else the player stops.
+    """
+
+    def __init__(self):
+        self.seen = [True] * 6
+
+    def step(self, label, contacts, first, ends, last):
+        parts = label.split()
+        leg = LEGS.index(parts[1]) if len(parts) > 2 and parts[1] in LEGS else -1
+        if first and leg >= 0 and parts[2] in ("adım", "kaldır"):
+            self.seen[leg] = False
+        self.seen = [s or bool(c) for s, c in zip(self.seen, contacts)]
+        if not (ends and ("gövde" in label or last)):
+            return []
+        lifted = leg if label.endswith("gövde-2") else -1
+        return [LEGS[k] for k in range(6) if k != lifted and not self.seen[k]]
+
+
+def wait_contacts(guard, label, first, last, timeout: float = 0.8) -> None:
+    """At the end of a body shift: wait briefly for any sole still missing."""
+    end = time.monotonic() + timeout
+    while True:
+        data = get("telemetry", timeout=0.5)
+        problem = contacts_problem(data)
+        if problem and "gelmiyor" in problem:
+            off = None
+        else:
+            off = guard.step(label, (data.get("foot") or {}).get("contacts", [False] * 6), first, True, last)
+        if off == []:
+            return
+        if time.monotonic() > end:
+            raise RuntimeError(problem if off is None else f"ayak teması yok: {', '.join(off)}")
+        time.sleep(0.05)
+
+
+# Simulation robot models whose sequences may run on the robot. 2026-12-03:
+# switch feet (Ø32 silicone caps 61 mm past the tibia tip hole), curved
+# femur/tibia. Earlier sequences (bare CAD tip, 18 mm balls) had shorter legs.
+ROBOT_MODELS = ("meta1-switchfoot-bowedlinks-2026-12-03",)
 
 
 def send_frame(pool, angles, last):
@@ -176,7 +231,7 @@ def send_frame(pool, angles, last):
 
 
 def play(seq: dict, *, dry_run: bool, guard_deg: float, start_frame: int, use_contacts: bool,
-         fast: bool = False):
+         fast: bool = False, contacts_stop: bool = True):
     frames, labels = seq["frames"], seq["labels"]
     rate = float(seq.get("rate_hz", 10))
     roll0 = pitch0 = 0.0
@@ -187,12 +242,15 @@ def play(seq: dict, *, dry_run: bool, guard_deg: float, start_frame: int, use_co
     sent = 0
     t0 = time.monotonic()
     label = None
+    guard = SwitchGuard()
     with ThreadPoolExecutor(max_workers=6) as pool:
         for i in range(start_frame, len(frames)):
             angles, planned_pitch, label_index = frames[i]
+            first = labels[label_index] != label
             if labels[label_index] != label:
                 label = labels[label_index]
                 print(f"[{i:5d}/{len(frames)}] {time.monotonic() - t0:7.1f}s  {label}", flush=True)
+            last_of_label = i + 1 == len(frames) or labels[frames[i + 1][2]] != label
             if not dry_run:
                 sent += send_frame(pool, angles, last)
                 last = angles
@@ -215,6 +273,24 @@ def play(seq: dict, *, dry_run: bool, guard_deg: float, start_frame: int, use_co
                     )
                 if problems:
                     raise RuntimeError(f"kare {i} ({label}): " + "; ".join(problems))
+                if use_contacts:
+                    problem = contacts_problem(data)
+                    if problem and "gelmiyor" in problem:
+                        raise RuntimeError(f"kare {i} ({label}): {problem}")
+                    contacts = (data.get("foot") or {}).get("contacts", [False] * 6)
+                    if last_of_label and ("gövde" in label or i + 1 == len(frames)):
+                        if guard.step(label, contacts, first, True, i + 1 == len(frames)):
+                            try:
+                                wait_contacts(guard, label, False, i + 1 == len(frames))
+                            except RuntimeError as error:
+                                if contacts_stop:
+                                    raise RuntimeError(f"kare {i} ({label}): {error}") from None
+                                # Simulation 2026-12-03: a lightly loaded sole often stays
+                                # below the switch force while standing on its tread, so by
+                                # default this is reported, not a stop (--contacts-stop).
+                                print(f"  UYARI kare {i} ({label}): {error}", flush=True)
+                    else:
+                        guard.step(label, contacts, first, False, False)
             if fast:
                 continue
             target_time = t0 + (i - start_frame + 1) / rate
@@ -234,8 +310,13 @@ def main() -> int:
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
     p.add_argument("--fast", action="store_true", help="dry run without waiting (self-check)")
     p.add_argument("--com-cm", type=float, help="measured centre-of-mass offset ahead of the body centre, cm")
-    p.add_argument("--use-contacts", action="store_true", help="reserved (foot switches)")
+    p.add_argument("--no-contacts", action="store_true",
+                   help="do not read the foot switches at all (STAND preflight included)")
+    p.add_argument("--contacts-stop", action="store_true",
+                   help="stop when a landed sole has not closed its switch by the end of the next "
+                        "body shift (default: print a warning; see docs/STAIRS_FLIGHT16_2026-12-03.md)")
     a = p.parse_args()
+    a.use_contacts = not a.no_contacts
     with open(a.sequence, encoding="utf-8") as handle:
         seq = json.load(handle)
     if seq.get("format") != "apex-stair-sequence-1":
@@ -258,6 +339,7 @@ def main() -> int:
              use_contacts=False, fast=a.fast)  # fmt: skip
         print("DRY-RUN tamam (komut gönderilmedi)")
         return 0
+    seq["_use_contacts"] = a.use_contacts
     problems = preflight(seq) if a.start_frame == 0 else []
     for problem in problems:
         print(f"ÖN KONTROL: {problem}")
@@ -275,7 +357,7 @@ def main() -> int:
             return 1
     try:
         sent = play(seq, dry_run=False, guard_deg=a.guard_deg, start_frame=a.start_frame,
-                    use_contacts=a.use_contacts)  # fmt: skip
+                    use_contacts=a.use_contacts, contacts_stop=a.contacts_stop)  # fmt: skip
     except (RuntimeError, KeyboardInterrupt, URLError, OSError) as error:
         print(f"\nDURDURULDU: {error}")
         print("ESP son pozu tutuyor (MANUAL). Robotu elle destekle; merdivendeyken IDLE/STAND GÖNDERME.")

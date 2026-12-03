@@ -42,6 +42,12 @@ class SequenceParams:
     body_settle_s: float = 0.10  # hold after every body shift
     rate_hz: float = 10.0
     min_move_s: float = 0.5
+    # Foot-switch touchdown (2026-12-03): the last part of every landing is a
+    # probe that continues up to ``probe_m`` below the planned tread, at
+    # ``probe_speed_deg_s``; the player stops the leg when its switch closes and
+    # offsets that leg by the found height until it lifts again. 0 = off.
+    probe_m: float = 0.0
+    probe_speed_deg_s: float = 10.0
 
     def to_dict(self):
         return asdict(self)
@@ -68,6 +74,27 @@ def trapezoid(t, duration, total, v, acc):
 def minjerk(t):
     t = np.clip(t, 0.0, 1.0)
     return t * t * t * (10 + t * (-15 + 6 * t))
+
+
+class Frame(tuple):
+    """(t, q, pitch, label); touchdown data, when the sequence has any, in ``.x``:
+
+    ``jz``    (18,) dq/dz: joint change per metre of sole height, per leg
+    ``probe`` leg probing for its tread in this frame (or None)
+    ``fz``    planned sole height of the probing leg in this frame
+    ``pz``    planned tread height of the probing leg (end of the probe = pz - probe_m)
+    ``lift``  (leg, fraction) while a leg lifts off: its height offset fades out
+    """
+
+
+def make_frame(t, q, pitch, label, x=None):
+    f = Frame((t, q, pitch, label))
+    f.x = x
+    return f
+
+
+def frame_x(frame):
+    return getattr(frame, "x", None)
 
 
 class SequenceBuilder:
@@ -109,7 +136,7 @@ class SequenceBuilder:
         return out
 
     # ----------------------------------------------------------------- IK
-    def ik(self, body, pitch, feet):
+    def ik(self, body, pitch, feet, clip=True):
         rot = rotation(pitch)
         q = np.zeros(18)
         ok = True
@@ -121,7 +148,20 @@ class SequenceBuilder:
             angles, reach, _ = self.geom.ik(leg, p)
             q[3 * leg : 3 * leg + 3] = angles
             ok &= bool(reach)
-        return np.clip(q, self.low, self.high), ok
+        return (np.clip(q, self.low, self.high) if clip else q), ok
+
+    def probe_depth(self, leg, body, pitch, feet, land, margin_deg=4.0):
+        """Deepest probe (<= probe_m) whose end pose keeps the leg's joints
+        ``margin_deg`` inside their limits (a probe past a joint stop cannot press)."""
+        m = math.radians(margin_deg)
+        for d in np.linspace(self.params.probe_m, 0.0, 11):
+            f = np.asarray(feet, float).copy()
+            f[leg] = land - np.array([0.0, 0.0, self.params.press_m + d])
+            q, ok = self.ik(body, pitch, f, clip=False)
+            j = slice(3 * leg, 3 * leg + 3)
+            if ok and np.all(q[j] >= self.low[j] + m) and np.all(q[j] <= self.high[j] - m):
+                return float(d)
+        return 0.0
 
     def _tip_lowest(self, leg, angles, body, rot):
         """World height of the lowest point of the foot region for leg joint angles."""
@@ -166,7 +206,15 @@ class SequenceBuilder:
         return target
 
     # ------------------------------------------------------------- timing
-    def _emit(self, pose_at, label, *, min_s=None):
+    def _jz(self, body, pitch, feet, q):
+        if self.params.probe_m <= 0:
+            return None
+        up = np.asarray(feet, float).copy()
+        up[:, 2] += 0.001
+        q2, _ = self.ik(body, pitch, up)
+        return ((q2 - q) / 0.001).astype(np.float32)
+
+    def _emit(self, pose_at, label, *, min_s=None, probe=None, lift=None, speed=None):
         """Sample ``pose_at(u) -> (body, pitch, feet)`` and time it.
 
         The geometric parameter is re-timed by joint travel (the largest
@@ -180,7 +228,7 @@ class SequenceBuilder:
         step = np.degrees(np.abs(np.diff(qs, axis=0))).max(axis=1)
         travel = np.r_[0.0, np.cumsum(step)]
         total = float(travel[-1])
-        v, acc = p.speed_deg_s, p.accel_deg_s2
+        v, acc = (speed or p.speed_deg_s), p.accel_deg_s2
         if total > v * v / acc:
             duration = total / v + v / acc
         else:
@@ -194,16 +242,28 @@ class SequenceBuilder:
             body, pitch, feet = pose_at(u)
             q, _ = self.ik(body, pitch, feet)
             self.t += 1.0 / p.rate_hz
-            self.frames.append((self.t, q, pitch, label))
+            x = None
+            if p.probe_m > 0:
+                x = {"jz": self._jz(body, pitch, feet, q), "probe": None, "lift": None}
+                if probe is not None:
+                    leg, pz = probe
+                    x.update(probe=leg, fz=float(feet[leg][2]), pz=float(pz))
+                if lift is not None:
+                    x["lift"] = (lift, i / n)
+            self.frames.append(make_frame(self.t, q, pitch, label, x))
         return duration
 
     def _hold(self, seconds, label):
         if not self.frames or seconds <= 0:
             return
-        _, q, pitch, _ = self.frames[-1]
+        last = self.frames[-1]
+        _, q, pitch, _ = last
+        x = frame_x(last)
+        if x is not None:
+            x = {"jz": x["jz"], "probe": None, "lift": None}
         for _ in range(math.ceil(seconds * self.params.rate_hz)):
             self.t += 1.0 / self.params.rate_hz
-            self.frames.append((self.t, q, pitch, label))
+            self.frames.append(make_frame(self.t, q, pitch, label, x))
 
     # ------------------------------------------------------------- motions
     def start(self, body, pitch, feet):
@@ -211,7 +271,10 @@ class SequenceBuilder:
         if not ok:
             raise ValueError("start pose is not reachable")
         self.state = (np.asarray(body, float), float(pitch), np.asarray(feet, float).copy())
-        self.frames.append((0.0, q, pitch, "start"))
+        x = None
+        if self.params.probe_m > 0:
+            x = {"jz": self._jz(body, pitch, feet, q), "probe": None, "lift": None}
+        self.frames.append(make_frame(0.0, q, pitch, "start", x))
 
     def body_to(self, body, pitch, label):
         """Shift the body with every sole planted.
@@ -260,16 +323,21 @@ class SequenceBuilder:
         self.state = (b1, p1, feet)
         self._hold(self.params.body_settle_s, label)
 
-    def swing(self, leg, path, label, *, land=True):
+    def swing(self, leg, path, label, *, land=True, from_ground=True):
         body, pitch, feet = self.state
         path = np.asarray(path, float).copy()
+        planned_land = path[-1].copy()
+        probing = land and self.params.probe_m > 0
+        depth = self.probe_depth(leg, body, pitch, feet, planned_land) if probing else 0.0
+        self.probe_depths = getattr(self, "probe_depths", []) + ([depth] if probing else [])
         if land:
-            path[-1, 2] -= self.params.press_m
+            path[-1, 2] -= self.params.press_m + depth
         start = feet[leg].copy()
         path[0] = start  # lift from where the (pressed) sole actually is
         # Corner-to-corner moves; each stops, so the firmware limiter never cuts a corner.
         stops = sorted({0, len(path) - 1, *[c for c in CORNERS if c < len(path)]})
-        for a, b in zip(stops, stops[1:]):
+        pairs = list(zip(stops, stops[1:]))
+        for k_seg, (a, b) in enumerate(pairs):
             pts = path[a : b + 1]
             lengths = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
             if lengths[-1] < 1e-6:
@@ -283,9 +351,15 @@ class SequenceBuilder:
                 f[leg] = pts[i] + w * (pts[i + 1] - pts[i])
                 return body, pitch, f
 
-            self._emit(pose_at, label, min_s=0.2)
+            last = k_seg == len(pairs) - 1
+            probe = (leg, planned_land[2] - self.params.press_m) if probing and last else None
+            lift = leg if (from_ground and k_seg == 0 and self.params.probe_m > 0) else None
+            self._emit(pose_at, label, min_s=0.2, probe=probe, lift=lift,
+                       speed=self.params.probe_speed_deg_s if probe is not None else None)  # fmt: skip
         feet = feet.copy()
         feet[leg] = path[-1]
+        if probing:
+            feet[leg][2] += depth  # the switch stops it on the tread
         self.state = (body, pitch, feet)
         if land:
             self._hold(self.params.settle_s, label)
@@ -311,7 +385,7 @@ class SequenceBuilder:
             split = int(st["split"])
             self.swing(leg, path[: split + 1], f"{name} kaldır", land=False)
             self.body_to(st["body2"], st["pitch2"], f"{name} gövde-2")
-            self.swing(leg, path[split:], f"{name} bas")
+            self.swing(leg, path[split:], f"{name} bas", from_ground=False)
         else:
             self.swing(leg, path, f"{name} adım")
 
@@ -397,6 +471,20 @@ def lead_targets(frames, lead):
     return [frames[min(i + lead, end[i])][1] for i in range(n)]
 
 
+def lead_index(frames, lead):
+    """Index of the frame whose targets ``lead_targets`` sends at each frame."""
+    n = len(frames)
+    if lead <= 0 or n == 0:
+        return list(range(n))
+    end = [0] * n
+    last = n - 1
+    for i in range(n - 1, -1, -1):
+        if i < n - 1 and frames[i + 1][3] != frames[i][3]:
+            last = i
+        end[i] = last
+    return [min(i + lead, end[i]) for i in range(n)]
+
+
 class FirmwareManualFilter:
     """ESP v57.38 MANUAL-mode trapezoidal limiter, per joint, in degrees."""
 
@@ -419,6 +507,132 @@ class FirmwareManualFilter:
         return np.radians(self.angle)
 
 
+class SwitchGuard:
+    """Foot-switch safety rule of the stair player (tools/apex_stair_sequence_player.py).
+
+    A leg that lifts (labels ``NN LEG adım|kaldır``) must close its switch at
+    least once after it lands. When a body shift ends (labels with ``gövde``)
+    and at the end of the sequence, every leg standing on the stairs must have
+    done so; otherwise that sole is not on a tread (missed nosing, slid off)
+    and the player stops. A sole that touches lightly may open its switch
+    again in a body shift; that is not an alarm.
+    """
+
+    def __init__(self):
+        self.seen = np.ones(6, bool)
+
+    def step(self, label, switches, first, ends, last):
+        parts = label.split()
+        leg = LEGS6.index(parts[1]) if len(parts) > 2 and parts[1] in LEGS6 else -1
+        if first and leg >= 0 and parts[2] in ("adım", "kaldır"):
+            self.seen[leg] = False
+        self.seen |= np.asarray(switches, bool)
+        if not (ends and ("gövde" in label or last)):
+            return []
+        lifted = leg if label.endswith("gövde-2") else -1
+        return [LEGS6[k] for k in range(6) if k != lifted and not self.seen[k]]
+
+
+class Touchdown:
+    """Foot-switch touchdown during playback (what the Pi player does).
+
+    A frame carrying touchdown data (``Frame.x``) is sent as its joint targets
+    plus, per leg, ``jz * dz``: ``dz`` is how far above (+) or below (-) its
+    planned tread that leg found the surface on its last landing. During a
+    probe the leg descends below the plan until its switch closes; from then
+    on it holds that target and ``dz`` becomes the found height. A probe that
+    ends without the switch closing is a missed tread (the player stops).
+    The switch is read once per 10 Hz frame, as the player reads telemetry.
+    """
+
+    PRESS_M = 0.004  # after the switch closes, the leg goes this much further and holds
+
+    def __init__(self, env):
+        self.env = env
+        self.on = hasattr(env, "foot_switches")
+        self.jz_active = None
+        self.dz = np.zeros(6)
+        self.active = -1
+        self.hit = False
+        self.hold = None
+        self.last_fz = 0.0
+        self.pz = 0.0
+        self.misses = []
+        self.found = []
+        # A probe that reaches its end without the switch: the sole may still be
+        # on the tread, lightly loaded. It must close before that leg lifts again.
+        self.pending = {}  # leg -> label of the unconfirmed landing
+        self.unconfirmed = 0
+
+    def snapshot(self):
+        return (self.dz.copy(), self.active, self.hit, None if self.hold is None else self.hold.copy(),
+                self.last_fz, self.pz, list(self.misses), list(self.found), dict(self.pending),
+                self.unconfirmed)  # fmt: skip
+
+    def restore(self, snap):
+        (dz, self.active, self.hit, hold, self.last_fz, self.pz, misses, found, pending,
+         self.unconfirmed) = snap  # fmt: skip
+        self.dz = dz.copy()
+        self.hold = None if hold is None else hold.copy()
+        self.misses, self.found, self.pending = list(misses), list(found), dict(pending)
+
+    def target(self, q, x_now, x_sent, q_now, label):
+        """Joint targets to send for this frame (``x_now``: the frame being played,
+        ``x_sent``/``q``: the frame whose targets go out, ahead by the lead)."""
+        if not self.on or x_sent is None:
+            return q
+        q = np.array(q, float)
+        probe = None if x_now is None else x_now.get("probe")
+        if probe is not None and self.active != probe:  # a probe begins
+            self.active, self.hit, self.hold = probe, False, None
+            self.dz[probe] = 0.0
+            self.pz = x_now["pz"]
+        elif probe is None and self.active >= 0:  # the probe ended
+            if not self.hit:
+                self.dz[self.active] = self.last_fz - self.pz
+                self.pending[self.active] = label
+                self.unconfirmed += 1
+            self.active = -1
+        lift = None if x_now is None else x_now.get("lift")
+        if lift is not None and lift[0] in self.pending:  # lifting a leg never confirmed
+            self.misses.append((self.pending.pop(lift[0]), LEGS6[lift[0]], round(self.dz[lift[0]], 4)))
+        lift = x_sent.get("lift")
+        dz = self.dz.copy()
+        if lift is not None:
+            leg, frac = lift
+            dz[leg] *= 1.0 - frac
+            if frac >= 1.0 - 1e-9:
+                self.dz[leg] = 0.0
+        jz = np.asarray(x_sent["jz"], float).reshape(6, 3)
+        for leg in range(6):
+            if dz[leg] != 0.0 and leg != self.active:
+                q[3 * leg : 3 * leg + 3] += jz[leg] * dz[leg]
+        if self.active >= 0:
+            a = self.active
+            if self.hit:
+                q[3 * a : 3 * a + 3] = self.hold
+            else:  # no lead while probing: the leg follows the frame being played
+                q[3 * a : 3 * a + 3] = np.asarray(q_now, float)[3 * a : 3 * a + 3]
+                self.last_fz = x_now["fz"]
+                self.jz_active = np.asarray(x_now["jz"], float).reshape(6, 3)[a]
+        return q
+
+    def sense(self, q_sent):
+        """After the frame: close the probe if the switch is on."""
+        if not self.on:
+            return
+        switches = self.env.foot_switches()
+        for leg in list(self.pending):
+            if switches[leg]:
+                del self.pending[leg]
+        a = self.active
+        if a >= 0 and not self.hit and switches[a]:
+            self.hit = True
+            self.hold = np.asarray(q_sent, float)[3 * a : 3 * a + 3] - self.jz_active * self.PRESS_M
+            self.dz[a] = self.last_fz - self.PRESS_M - self.pz
+            self.found.append(round(float(self.dz[a]), 4))
+
+
 def _attitude(data):
     w, x, y, z = data.qpos[3:7]
     roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
@@ -427,7 +641,7 @@ def _attitude(data):
 
 
 def run_sequence(env, frames, *, rate_hz=10.0, guard_deg=12.0, goal_level=None,
-                 on_tick=None, tick_every=5):  # fmt: skip
+                 on_tick=None, tick_every=5, switch_guard=False):  # fmt: skip
     """Play ``frames`` (t, q, pitch, label) open loop; return episode metrics.
 
     The planned pitch convention is nose-up positive; MuJoCo's pitch about +y
@@ -448,7 +662,11 @@ def run_sequence(env, frames, *, rate_hz=10.0, guard_deg=12.0, goal_level=None,
     step = 0
     start_z = float(data.qpos[2])
     label = "start"
+    touch = Touchdown(env) if any(frame_x(f) is not None for f in frames[:50]) else None
+    guard = SwitchGuard()
     for index, (_, q, planned_pitch, label) in enumerate(frames):
+        if touch is not None:
+            q = touch.target(q, frame_x(frames[index]), frame_x(frames[index]), q, label)
         for _ in range(per_frame):
             target = filt.step(q)
             env._apply_joint_targets(target, observe_contacts=observe)
@@ -481,12 +699,31 @@ def run_sequence(env, frames, *, rate_hz=10.0, guard_deg=12.0, goal_level=None,
             if guard_deg is not None and err > guard_deg:
                 metrics["abort"] = f"{label}: eğim farkı {err:.1f}°"
                 break
+        # Foot-switch guard, as the Pi player runs it (switch_guard_check).
+        if hasattr(env, "foot_switches"):
+            first = index == 0 or frames[index - 1][3] != label
+            ends = index + 1 == len(frames) or frames[index + 1][3] != label
+            off = guard.step(label, env.foot_switches(), first, ends, index + 1 == len(frames))
+            if off:
+                metrics.setdefault("switch_alarms", []).append((label, off))
+                if switch_guard and metrics["abort"] is None:
+                    metrics["abort"] = f"{label}: ayak teması yok {','.join(off)}"
+        if touch is not None:
+            touch.sense(q)
+            if touch.misses and metrics["abort"] is None:
+                metrics["abort"] = f"{touch.misses[-1][0]}: {touch.misses[-1][1]} basamağı bulamadı"
         if metrics["fallen"] or metrics["abort"]:
             break
+    if touch is not None:
+        found = np.array(touch.found) if touch.found else np.zeros(1)
+        metrics["touchdown"] = {"landings": len(touch.found), "misses": touch.misses,
+                                "unconfirmed": touch.unconfirmed,
+                                "dz_min_m": round(float(found.min()), 4), "dz_max_m": round(float(found.max()), 4)}
     # Let the last pose settle, then judge.
     if not (metrics["fallen"] or metrics["abort"]):
+        last_q = frames[-1][1] if touch is None else q
         for _ in range(25):
-            env._apply_joint_targets(filt.step(frames[-1][1]), observe_contacts=observe)
+            env._apply_joint_targets(filt.step(last_q), observe_contacts=observe)
     feet = data.xpos[env._foot_ids]
     contacts = env._contacts().astype(bool)
     metrics["sim_time_s"] = round(step * FIRMWARE_DT, 2)
@@ -536,6 +773,7 @@ class SequenceRunner:
                 self.sole[g] = name.endswith("foot_geom") or "_tibia_sole" in name
         self._force = np.zeros(6)
         self.ticks = 0
+        self.touch = Touchdown(env)
         self._saved = mujoco.MjData(env.model)
         self.commit()
 
@@ -543,12 +781,14 @@ class SequenceRunner:
         env = self.env
         mujoco.mj_copyData(self._saved, env.model, env.data)
         self._filt = (self.filt.angle.copy(), self.filt.velocity.copy(), self.ticks)
+        self._touch = self.touch.snapshot()
 
     def rewind(self):
         env = self.env
         mujoco.mj_copyData(env.data, env.model, self._saved)
         angle, velocity, self.ticks = self._filt
         self.filt.angle, self.filt.velocity = angle.copy(), velocity.copy()
+        self.touch.restore(self._touch)
 
     def run(self, frames, *, give_up_deg=25.0, on_tick=None, tick_every=10):
         env, data, model = self.env, self.env.data, self.env.model
@@ -558,8 +798,13 @@ class SequenceRunner:
              "max_interleg_n": 0.0}  # fmt: skip
         err = 0.0
         targets = lead_targets(frames, self.lead)
+        sent_index = lead_index(frames, self.lead)
+        probing = any(frame_x(f) is not None for f in frames)
+        miss0 = len(self.touch.misses)
         for index, (_, _q, planned_pitch, label) in enumerate(frames):
             q = targets[index]
+            if probing:
+                q = self.touch.target(q, frame_x(frames[index]), frame_x(frames[sent_index[index]]), _q, label)
             for _ in range(self.per_frame):
                 env._apply_joint_targets(self.filt.step(q))
                 self.ticks += 1
@@ -609,11 +854,17 @@ class SequenceRunner:
                 if on_tick is not None and self.ticks % tick_every == 0:
                     on_tick(self, label)
                 if m["fallen"] or err > give_up_deg:
+                    m["probe_misses"] = self.touch.misses[miss0:]
                     m["end_tilt_error_deg"] = err
                     touch = self.sole_touch()
                     m["end_contacts"] = int(touch.sum())
                     m["end_missing"] = [LEGS6[i] for i, c in enumerate(touch) if not c]
                     return m
+            if probing:
+                self.touch.sense(q)
+        if probing and self.touch.active >= 0 and index == len(frames) - 1:
+            pass  # a probe never ends a chunk (settle frames follow every landing)
+        m["probe_misses"] = self.touch.misses[miss0:]
         m["end_tilt_error_deg"] = err
         touch = self.sole_touch()
         m["end_contacts"] = int(touch.sum())
@@ -642,22 +893,47 @@ class SequenceRunner:
 LEGS6 = ("RF", "RM", "RR", "LF", "LM", "LR")
 
 
+def _x_json(x):
+    if x is None:
+        return None
+    out = {"jz": np.round(np.asarray(x["jz"], float), 3).tolist()}
+    if x.get("probe") is not None:
+        out.update(probe=int(x["probe"]), fz=round(x["fz"], 5), pz=round(x["pz"], 5))
+    if x.get("lift") is not None:
+        out["lift"] = [int(x["lift"][0]), round(float(x["lift"][1]), 4)]
+    return out
+
+
+def _x_load(r):
+    x = r.get("x")
+    if x is None:
+        return None
+    return {"jz": np.asarray(x["jz"], np.float32), "probe": x.get("probe"), "fz": x.get("fz"),
+            "pz": x.get("pz"), "lift": tuple(x["lift"]) if x.get("lift") else None}  # fmt: skip
+
+
 def save_frames(path, frames, meta):
-    rows = [
-        {"t": round(t, 3), "q": np.round(q, 5).tolist(), "pitch": round(float(p), 5), "label": lb}
-        for t, q, p, lb in frames
-    ]
+    rows = []
+    for f in frames:
+        t, q, p, lb = f
+        row = {"t": round(t, 3), "q": np.round(q, 5).tolist(), "pitch": round(float(p), 5), "label": lb}
+        x = _x_json(frame_x(f))
+        if x is not None:
+            row["x"] = x
+        rows.append(row)
     path.write_text(json.dumps({"meta": meta, "frames": rows}), encoding="utf-8")
 
 
 def load_frames(path):
     blob = json.loads(path.read_text(encoding="utf-8"))
     return blob["meta"], [
-        (r["t"], np.asarray(r["q"], float), r["pitch"], r["label"]) for r in blob["frames"]
+        make_frame(r["t"], np.asarray(r["q"], float), r["pitch"], r["label"], _x_load(r))
+        for r in blob["frames"]
     ]
 
 
 __all__ = [
-    "SequenceParams", "SequenceBuilder", "build_sequence", "run_sequence",
+    "SequenceParams", "SequenceBuilder", "build_sequence", "run_sequence", "Frame", "make_frame",
+    "frame_x", "Touchdown",
     "FirmwareManualFilter", "SequenceRunner", "save_frames", "load_frames", "check_stance",
 ]  # fmt: skip

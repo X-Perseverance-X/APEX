@@ -1,5 +1,8 @@
 # META-1 · 16 cm düz merdiven — 2026-11-29 (30 Kasım güncellemesi en üstte)
 
+> **2026-12-03:** Switch'li silikon ayaklar takıldı; güncel durum `STAIRS_FLIGHT16_2026-12-03.md`.
+> Aşağıdaki sekanslar eski (kısa) bacak içindir, robotta çalıştırma.
+
 ## ⚠️ 2026-11-30: 29 Kasım çıkış sekansı geri çekildi, robotta çalıştırma
 
 29 Kasım'daki `flight16-up.json` simülasyonda **18 mm yarıçaplı top ayak** ve

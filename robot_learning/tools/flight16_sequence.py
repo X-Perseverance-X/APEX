@@ -199,9 +199,9 @@ def make_refiner(env, direction, com):
     return refine
 
 
-def build(variant, params, com_plan):
+def build(variant, params, com_plan, plan_path=None):
     direction = "down" if variant == "down" else "up"
-    plan = json.loads((RUNS / PLAN[variant]).read_text(encoding="utf-8"))
+    plan = json.loads(Path(plan_path or RUNS / PLAN[variant]).read_text(encoding="utf-8"))
     course = COURSE["up" if variant == "back" else variant]
     env = FlightEnv(course, randomize=False)
     env.reset(seed=0)
@@ -228,11 +228,15 @@ def main():
     p.add_argument("--settle", type=float, default=0.25)
     p.add_argument("--com-plan", type=float, nargs="+", default=[0.0, 0.03, 0.06])
     p.add_argument("--output", type=Path)
+    p.add_argument("--probe", type=float, default=0.0,
+                   help="foot-switch touchdown: probe this far below each planned tread, m (0 = open loop)")
+    p.add_argument("--rise-err", type=float, default=None, help="per-riser height error range, m (default 0.004)")
+    p.add_argument("--plan", type=Path, default=None, help="plan file (default runs/flight16/plan-<variant>.json)")
     a = p.parse_args()
     params = SequenceParams(speed_deg_s=a.speed, crest_extra_m=a.crest_extra, press_m=a.press,
-                            settle_s=a.settle)  # fmt: skip
+                            settle_s=a.settle, probe_m=a.probe)  # fmt: skip
     t0 = time.time()
-    frames, unchecked = build(a.variant, params, a.com_plan)
+    frames, unchecked = build(a.variant, params, a.com_plan, a.plan)
     print(f"{len(frames)} frames, {frames[-1][0] / 60:.1f} min, unchecked body shifts {unchecked}, "
           f"built in {time.time() - t0:.0f}s", flush=True)
     out = a.output or RUNS / f"sequence-{a.variant}.json"
@@ -242,6 +246,9 @@ def main():
     runs = ([("nominal", None)] if a.nominal else []) + [("seed", a.seed + i) for i in range(a.episodes)]
     for kind, seed in runs:
         env = FlightEnv(COURSE[a.variant], randomize=kind == "seed")
+        if a.rise_err is not None:
+            import dataclasses as _dc
+            env.randomization = _dc.replace(env.randomization, rise_m=a.rise_err)
         env.reset(seed=seed or 0)
         t1 = time.time()
         m = run_sequence(env, frames, goal_level=GOAL[a.variant])
@@ -249,7 +256,7 @@ def main():
         results.append(m)
         print(json.dumps({k: m[k] for k in ("seed", "success", "fallen", "abort", "last_label",
                           "max_tilt_error_deg", "chassis_contact_s", "feet_on_goal", "sim_time_s",
-                          "wall_s", "max_servo_load")} | {"sample": {k: v for k, v in m["sample"].items()
+                          "wall_s", "max_servo_load")} | {"touchdown": m.get("touchdown")} | {"sample": {k: v for k, v in m["sample"].items()
                           if "err" not in k}}), flush=True)  # fmt: skip
     ok = [r for r in results if r["seed"] is not None]
     if ok:

@@ -24,6 +24,8 @@ class FakeRobot:
         self.pitch = 0.0
         self.pitch_after_pose = None  # body attitude once the legs start moving
         self.poses = []
+        self.contacts = [True] * 6
+        self.contacts_after_pose = None  # switch states once the legs start moving
         self.lock = threading.Lock()
 
     def telemetry(self):
@@ -34,6 +36,7 @@ class FakeRobot:
                       "pca_left_online": True, "config_valid": True, "home_set": True,
                       "firmware_version": player.FIRMWARE, "spine_state": self.state,
                       "battery_right_v": self.battery},
+            "foot_age_s": 0.02, "foot": {"contacts": list(self.contacts)},
         }
 
     def command(self, device, action, value):
@@ -45,6 +48,8 @@ class FakeRobot:
                 self.mode = 2
                 if self.pitch_after_pose is not None:
                     self.pitch = self.pitch_after_pose
+                if self.contacts_after_pose is not None:
+                    self.contacts = list(self.contacts_after_pose)
                 return {"ok": True, "message": "LEG_LAB_POSE"}
             if device == "SPINE" and action == "MODE":
                 self.mode = 0
@@ -112,6 +117,51 @@ def test_preflight_ok_and_refusals(robot):
     old = dict(seq)
     old.pop("robot_model")  # the 2026-11-29 ball-foot sequences
     assert any("eski simülasyon" in p for p in player.preflight(old))
+    old["robot_model"] = "meta1-cadfoot-bowedlinks-2026-11-30"  # before the switch feet
+    assert any("eski simülasyon" in p for p in player.preflight(old))
+    robot.contacts = [True, True, False, True, True, True]
+    assert any("ayak teması yok: RR" in p for p in player.preflight(seq))
+
+
+def guard_sequence():
+    seq = sequence(n=18)
+    for k, f in enumerate(seq["frames"]):
+        f[2] = k // 6
+    seq["labels"] = ["01 LM adım", "02 RF gövde", "02 RF kaldır"]
+    return seq
+
+
+def test_switch_guard_stops_when_a_landed_sole_never_closes(robot):
+    seq = guard_sequence()
+    robot.contacts_after_pose = [True, True, True, True, False, True]  # LM landed in the air
+    with pytest.raises(RuntimeError, match="ayak teması yok: LM"):
+        player.play(seq, dry_run=False, guard_deg=12.0, start_frame=0, use_contacts=True)
+
+
+def test_switch_guard_warns_by_default(robot, capsys):
+    seq = guard_sequence()
+    robot.contacts_after_pose = [True, True, True, True, False, True]
+    player.play(seq, dry_run=False, guard_deg=12.0, start_frame=0, use_contacts=True, contacts_stop=False)
+    assert "UYARI" in capsys.readouterr().out
+
+
+def test_switch_guard_passes_normal_climb(robot):
+    seq = guard_sequence()
+    robot.contacts_after_pose = [True] * 6
+    player.play(seq, dry_run=False, guard_deg=12.0, start_frame=0, use_contacts=True)
+
+
+def test_switch_guard_rule():
+    g = player.SwitchGuard()
+    on = [True] * 6
+    assert g.step("01 RF adım", [False] + on[1:], True, False, False) == []
+    assert g.step("02 LM gövde", [False] + on[1:], True, True, False) == ["RF"]  # RF never closed
+    assert g.step("02 LM gövde", on, False, True, False) == []
+    # light sole reopening during a shift after it had closed: no alarm
+    assert g.step("03 RR gövde", [False] + on[1:], True, True, False) == []
+    # the lifted leg of a two-pose move is exempt in gövde-2
+    assert g.step("04 RF kaldır", [False] + on[1:], True, False, False) == []
+    assert g.step("04 RF gövde-2", [False] + on[1:], True, True, False) == []
 
 
 def test_play_streams_changed_legs_only(robot):

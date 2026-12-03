@@ -33,7 +33,7 @@ def robot_model(env, com_shifts, torque_scale):
     weight = float(env.model.body_mass.sum() * abs(env.model.opt.gravity[2]))
     geom = LegGeometry.from_env(env)
     sole = geom.radius  # foot point above the tread (foot-tip capsule radius)
-    geom.radius = max(sole, FOOT_FOOTPRINT_M)  # horizontal clearances keep the old footprint
+    geom.radius = max(sole, getattr(env, "footprint_m", FOOT_FOOTPRINT_M))  # horizontal clearance
     return RobotModel(geom, torque, variants, weight, sole=sole)
 
 

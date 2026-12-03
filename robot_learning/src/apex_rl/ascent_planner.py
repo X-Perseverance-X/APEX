@@ -50,6 +50,9 @@ class LegGeometry:
     # (6, n, 5) arrays of x along the link, z off the link line in the leg
     # plane, y lo/hi along the joint axis, half thickness in z}. None: straight links.
     profiles: dict | None = None
+    # Optional per-leg offset of the foot point along the knee axis (m, leg
+    # frame +y at coxa 0): the switch-foot caps sit 7.6 mm off the leg plane.
+    lateral: np.ndarray | None = None
 
     @classmethod
     def from_env(cls, env):
@@ -61,6 +64,7 @@ class LegGeometry:
             env.joint_high.copy(),
             env.config["foot_radius_m"],
             getattr(env, "link_profiles", None),
+            getattr(env, "foot_lateral_m", None),
         )
 
     def to_leg(self, leg, body_points):
@@ -86,12 +90,18 @@ class LegGeometry:
         """
         length, a, b = self.lengths
         x, y, z = leg_points[..., 0], leg_points[..., 1], leg_points[..., 2]
-        radius = np.hypot(x, y) - length
+        e = 0.0 if self.lateral is None else float(self.lateral[leg])
+        if e:
+            # foot = R(coxa) (r, e, z): |xy|^2 = r^2 + e^2, coxa = atan2(y, x) - atan2(e, r)
+            r_total = np.sqrt(np.maximum(x * x + y * y - e * e, 1e-9))
+            radius = r_total - length
+        else:
+            radius = np.hypot(x, y) - length
         cos_knee = (radius**2 + z**2 - a * a - b * b) / (2 * a * b)
         reach = np.abs(cos_knee) <= 0.995
         knee = -np.arccos(np.clip(cos_knee, -0.995, 0.995))
         shoulder = np.arctan2(z, radius) - np.arctan2(b * np.sin(knee), a + b * np.cos(knee))
-        coxa = np.arctan2(y, x)
+        coxa = np.arctan2(y, x) - (np.arctan2(e, r_total) if e else 0.0)
         q = np.stack((coxa, shoulder, knee), -1)
         lim = slice(3 * leg, 3 * leg + 3)
         low = self.low[lim].copy()

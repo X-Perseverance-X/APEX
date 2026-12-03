@@ -69,7 +69,9 @@ def test_foot_tip_and_bowed_links():
     the start mark, no leg link other than the soles touches anything."""
     import mujoco
 
-    env = FlightEnv("flight16-up-8", randomize=False)
+    from apex_rl.flight16 import FOOT_CADTIP
+
+    env = FlightEnv("flight16-up-8", randomize=False, foot=FOOT_CADTIP)
     env.reset(seed=0)
     m, d = env.model, env.data
     for _ in range(1000):
@@ -82,3 +84,38 @@ def test_foot_tip_and_bowed_links():
         assert 0.0 <= low < 0.003  # the CAD tip, under ~1 mm of silicone
     names = {m.geom(c.geom1).name + "|" + m.geom(c.geom2).name for c in d.contact[: d.ncon]}
     assert names and all("foot_geom" in n for n in names), names
+
+
+def test_switch_feet():
+    """2026-12-03 robot as built: the silicone caps stand on the floor, the CAD
+    tip is ~6 cm above it, the housings add 37 g per leg, and the switches
+    close under the standing load and open when a foot is unloaded."""
+    import mujoco
+
+    from apex_rl.flight16 import CAP_BOTTOM_FROM_HOLE_M, FOOT_CADTIP, FOOT_SWITCHCAP
+
+    env = FlightEnv("flight16-up-8", randomize=False)
+    assert env.foot == FOOT_SWITCHCAP
+    env.reset(seed=0)
+    m, d = env.model, env.data
+    for _ in range(1000):
+        mujoco.mj_step(m, d)
+    old = FlightEnv("flight16-up-8", randomize=False, foot=FOOT_CADTIP)
+    assert abs(float(m.body_mass.sum()) - float(old.model.body_mass.sum()) - 6 * 0.035) < 1e-6
+    for leg in ("rf", "rm", "rr", "lf", "lm", "lr"):
+        cap = d.geom_xpos[m.geom(f"{leg}_foot_geom").id][2]
+        assert abs(cap - 0.016) < 0.002  # Ø32 x 32 cap resting on the floor
+        g = m.geom(f"{leg}_tibia_cad").id
+        mesh = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[mesh] : m.mesh_vertadr[mesh] + m.mesh_vertnum[mesh]]
+        low = (v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g])[:, 2].min()
+        assert abs(low - (CAP_BOTTOM_FROM_HOLE_M - 0.005)) < 0.006  # tip end ~5 mm past the hole
+    names = {m.geom(c.geom1).name + "|" + m.geom(c.geom2).name for c in d.contact[: d.ncon]}
+    assert names and all("foot_geom" in n for n in names), names
+    force = env.foot_axial_force()
+    assert abs(force.sum() - float(m.body_mass.sum()) * 9.81) < 3.0
+    assert env.foot_switches().all()
+    # lift the whole robot: every switch opens
+    d.qpos[2] += 0.05
+    mujoco.mj_forward(m, d)
+    assert not env.foot_switches().any()

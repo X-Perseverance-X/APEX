@@ -419,7 +419,7 @@ def judge(results, accept_deg, may_lift=None):
 
 # Simulation robot model the sequence was trained on; the Pi player refuses
 # sequences of older models (the 18 mm ball feet / straight-link model).
-ROBOT_MODEL = "meta1-cadfoot-bowedlinks-2026-11-30"
+ROBOT_MODEL = "meta1-switchfoot-bowedlinks-2026-12-03"  # cap feet, 61 mm past the tip hole
 
 CLAMP_MARGIN_DEG = 3.5  # the exporter requires 3 deg inside the firmware clamp
 
@@ -641,7 +641,7 @@ def train(a):
             builder.body_to(scratch.state[0], scratch.state[1], "alt hazırlık gövde")
             builder.append_reversed(relabel(scratch.frames, "alt hazırlık"),
                                     (bottom, 0.0, stand_feet(env, bottom)))  # fmt: skip
-            builder.frames[-1] = builder.frames[-1][:3] + ("son STAND",)
+            builder.frames[-1] = make_frame(*builder.frames[-1][:3], "son STAND", frame_x(builder.frames[-1]))
         res = play(builder.frames[snap[1]:])
         ok, worst = judge(res, a.accept_deg)
         print(f"end re-foot: {'ok' if ok else 'WEAK'} worst tilt {worst:.1f}°", flush=True)
@@ -788,7 +788,13 @@ def main():
     p.add_argument("--max-steps", type=int, default=0, help="test: stop after this many plan steps")
     p.add_argument("--validate-only", action="store_true",
                    help="only validate the saved sequence-<variant>.json (--validate episodes)")
+    p.add_argument("--runs", type=Path, default=None,
+                   help="output folder (default robot_learning/runs/flight16)")
     a = p.parse_args()
+    if a.runs is not None:
+        global RUNS, LIVE
+        RUNS = a.runs.resolve()
+        LIVE = RUNS / "live"
     validate_only(a) if a.validate_only else train(a)
 
 
