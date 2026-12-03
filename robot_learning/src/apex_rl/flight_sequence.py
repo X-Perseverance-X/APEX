@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass
 
 import mujoco
@@ -27,14 +28,18 @@ MINJERK_V = 1.875  # peak / mean speed of a minimum-jerk move
 MINJERK_A = 5.7735  # peak acceleration * T^2 / distance
 FIRMWARE_MAX_SPEED = 24.0  # deg/s, MANUAL_LAB_MAX_SPEED_DEG_S (v57.38)
 FIRMWARE_MAX_ACCEL = 60.0  # deg/s^2, MANUAL_LAB_MAX_ACCEL_DEG_S2
+# APEX_LIMITER="speed,accel": simulate a firmware with a raised limiter (2026-12-03;
+# the servos do ~400 deg/s unloaded). The sequence is then timed at 90 % of it.
+if os.environ.get("APEX_LIMITER"):
+    FIRMWARE_MAX_SPEED, FIRMWARE_MAX_ACCEL = (float(v) for v in os.environ["APEX_LIMITER"].split(","))
 FIRMWARE_DT = 0.020
 CORNERS = (0, 6, 12, 18)  # swing_path key points: lift-off, up, over, landing
 
 
 @dataclass
 class SequenceParams:
-    speed_deg_s: float = 21.0  # peak joint speed (firmware MANUAL cap: 24 deg/s)
-    accel_deg_s2: float = 50.0  # firmware cap: 60 deg/s^2
+    speed_deg_s: float = 0.875 * FIRMWARE_MAX_SPEED  # peak joint speed (v57 cap: 24 deg/s -> 21)
+    accel_deg_s2: float = 0.833 * FIRMWARE_MAX_ACCEL  # v57 cap: 60 deg/s^2 -> 50
     crest_extra_m: float = 0.0  # added swing height over the planned crest
     press_m: float = 0.0  # landing target below the planned sole height (pressing loads
     # the stiff position servos against each other; 3 mm tipped the body in tests)
@@ -356,7 +361,7 @@ class SequenceBuilder:
             last = k_seg == len(pairs) - 1
             probe = (leg, planned_land[2] - self.params.press_m) if probing and last else None
             lift = leg if (from_ground and k_seg == 0 and self.params.probe_m > 0) else None
-            self._emit(pose_at, label, min_s=0.2, probe=probe, lift=lift,
+            self._emit(pose_at, label, min_s=0.08 if FIRMWARE_MAX_SPEED > 60 else 0.2, probe=probe, lift=lift,
                        speed=self.params.probe_speed_deg_s if probe is not None else None)  # fmt: skip
         feet = feet.copy()
         feet[leg] = path[-1]

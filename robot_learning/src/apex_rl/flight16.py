@@ -202,10 +202,14 @@ class FlightCourse(Course):
 # 27 cm treads (the measured first tread is 30 cm; 27 is the tighter case),
 # 2 cm nosing, the five straight steps below the winders. Course names then
 # start with "flight20". Unset: the 16 cm test flight, unchanged.
-FLIGHT_TAG = "flight20" if os.environ.get("APEX_FLIGHT", "16").strip() == "20" else "flight16"
+_FLIGHT_CM = os.environ.get("APEX_FLIGHT", "16").strip() or "16"
+# APEX_FLIGHT=<cm> other than 16: the home flight's straight part at that rise
+# (27 cm treads, 2 cm nosing, 5 risers, 90 cm wide), course names "flight<cm>".
+FLIGHT_TAG = f"flight{int(_FLIGHT_CM)}"
 FLIGHT16 = (
-    StraightFlight(rise_m=0.20, tread_m=0.27, risers=5, width_m=0.90, nosing_m=0.02)
-    if FLIGHT_TAG == "flight20" else StraightFlight()
+    StraightFlight()
+    if FLIGHT_TAG == "flight16"
+    else StraightFlight(rise_m=int(_FLIGHT_CM) / 100.0, tread_m=0.27, risers=5, width_m=0.90, nosing_m=0.02)
 )
 
 
@@ -582,7 +586,8 @@ class FlightEnv(LocomotionEnv):
     def __init__(self, course: str, *, randomize: bool = True,
                  randomization: FlightRandomization | None = None,
                  com_forward_m: float | None = None, supply_v: float | None = None,
-                 foot: str = FOOT_SWITCHCAP, hardware: str = HW_LEGACY):  # fmt: skip
+                 foot: str = FOOT_SWITCHCAP, hardware: str | None = None):  # fmt: skip
+        hardware = hardware or os.environ.get("APEX_HW", HW_LEGACY)
         if hardware not in (HW_LEGACY, HW_2026_12):
             raise ValueError(f"unknown hardware profile {hardware!r}")
         self.hardware = hardware

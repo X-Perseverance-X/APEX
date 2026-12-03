@@ -456,7 +456,8 @@ def train(a):
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     env = FlightEnv(course, randomize=False)
     env.reset(seed=0)
-    params = SequenceParams(speed_deg_s=a.speed, settle_s=a.settle, press_m=a.press)
+    params = SequenceParams(speed_deg_s=a.speed or SequenceParams().speed_deg_s, settle_s=a.settle,
+                            press_m=a.press)  # fmt: skip
     lo, hi = a.com_range
     com_static = [lo, 0.5 * (lo + hi), hi]  # the static checks hold for all three
     checker, refoot = make_checker_and_refoot(env, "up", com_static)
@@ -775,7 +776,8 @@ def main():
     p.add_argument("--search-iters", type=int, default=16,
                    help="simulated tries of the local pose search when no candidate passes")
     p.add_argument("--motion-weight", type=float, default=0.5)
-    p.add_argument("--speed", type=float, default=21.0)
+    p.add_argument("--speed", type=float, default=None,
+                   help="peak joint speed, deg/s (default 87.5 %% of the firmware limiter)")
     p.add_argument("--settle", type=float, default=0.25)
     p.add_argument("--shin-max-n", type=float, default=3.0,
                    help="most force a leg link other than the sole may put on the stairs, N")

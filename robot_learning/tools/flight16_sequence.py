@@ -238,7 +238,8 @@ def main():
     p.add_argument("--episodes", type=int, default=3)
     p.add_argument("--seed", type=int, default=20261129)
     p.add_argument("--nominal", action="store_true", help="also run one unrandomised episode")
-    p.add_argument("--speed", type=float, default=21.0)
+    p.add_argument("--speed", type=float, default=SequenceParams().speed_deg_s,
+                   help="peak joint speed, deg/s (default 87.5 %% of the firmware limiter)")
     p.add_argument("--crest-extra", type=float, default=0.0)
     p.add_argument("--press", type=float, default=0.0)
     p.add_argument("--settle", type=float, default=0.25)
