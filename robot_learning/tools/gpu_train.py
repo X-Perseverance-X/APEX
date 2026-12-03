@@ -111,7 +111,8 @@ def main():
                    help="idle time after each rollout step and PPO minibatch on a shared desktop")
     a = p.parse_args()
     out = ROOT / "runs" / "gpu" / a.run
-    if out.exists() and any(out.iterdir()):
+    launcher_logs = {"train.stdout.log", "train.stderr.log", "viewer.stdout.log", "viewer.stderr.log"}
+    if out.exists() and any(item.name not in launcher_logs for item in out.iterdir()):
         p.error(f"run already exists: {out}; choose a fresh --run name")
     if not 0 <= a.watch <= a.nworld or a.nworld <= 0:
         p.error("--watch must be between 0 and --nworld")
