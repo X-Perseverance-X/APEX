@@ -19,6 +19,17 @@ METRICS_FILE = "iterations.jsonl"
 LANE_SPACING = 1.65
 
 
+def lane_offsets(lanes: int, course: str = "") -> np.ndarray:
+    """(lanes, 2) x/y offsets: one row for up to 9 lanes, else a grid (many GPU robots)."""
+    wide = course.startswith("open")
+    dy = 2.3 if wide else LANE_SPACING
+    if lanes <= 9:
+        return np.c_[np.zeros(lanes), np.arange(lanes) * dy]
+    cols = int(np.ceil(np.sqrt(lanes)))
+    i = np.arange(lanes)
+    return np.c_[(i // cols) * 5.5, (i % cols) * dy]
+
+
 def training_recorder(stage: Path):
     from stable_baselines3.common.callbacks import BaseCallback
 
@@ -123,7 +134,17 @@ def read_records(path: Path):
 
 
 def fleet_model(course: str, lanes: int):
-    env = LocomotionEnv(course, randomize=False)
+    from .flight16 import FlightCourse, FlightEnv
+    from .locomotion import COURSES
+
+    if isinstance(COURSES.get(course), FlightCourse):
+        # Every FlightCourse (flight*, stairs*, open*) has its own robot: switch
+        # feet and slab links. The shared model would show 18 mm balls on the
+        # wrong tibia (2026-12-03: open22 fell through the old name check).
+
+        env = FlightEnv(course, randomize=False)
+    else:
+        env = LocomotionEnv(course, randomize=False)
     try:
         env.reset(seed=42)
         initial = env.data.qpos.copy()
@@ -141,9 +162,12 @@ def fleet_model(course: str, lanes: int):
     for node in list(world):
         if node not in shared:
             world.remove(node)
-    world.find("geom[@name='floor']").set("size", f"8 {max(4, lanes * LANE_SPACING)} 0.1")
+    offs_all = lane_offsets(lanes, course)
+    world.find("geom[@name='floor']").set(
+        "size", f"{8 + offs_all[:, 0].max()} {max(4, offs_all[:, 1].max() + 4)} 0.1")
+    offs = lane_offsets(lanes, course)
     for i in range(lanes):
-        frame = ET.SubElement(world, "frame", pos=f"0 {i * LANE_SPACING} 0")
+        frame = ET.SubElement(world, "frame", pos=f"{offs[i, 0]} {offs[i, 1]} 0")
         for encoded in scenery:
             component = ET.fromstring(encoded)
             for item in component.iter():
@@ -162,8 +186,29 @@ def watch_stage(stage: Path, *, live: bool):
     model, initial = fleet_model(metadata["course"], lanes)
     data = mujoco.MjData(model)
     lane_states = data.qpos.reshape(lanes, -1)
+    stair_geoms = {}
+    try:
+        from .locomotion import COURSES
+
+        base_rise = float(COURSES[metadata["course"]].flight.rise_m)
+        for gid in range(model.ngeom):
+            name = model.geom(gid).name or ""
+            if not name.startswith("lane"):
+                continue
+            lane, _, rest = name[4:].partition("_")
+            for prefix in ("course_step_", "course_nosing_"):
+                if rest.startswith(prefix):
+                    k = int(rest[len(prefix):])
+                    stair_geoms.setdefault(int(lane), []).append((gid, k, float(model.geom_pos[gid, 2]), base_rise))
+            if rest.startswith("course_baluster_"):
+                k = (int(rest[len("course_baluster_"):]) - 1) // 2 + 1
+                stair_geoms.setdefault(int(lane), []).append((gid, k, float(model.geom_pos[gid, 2]), base_rise))
+    except Exception:
+        stair_geoms = {}
     lane_states[:] = initial
-    offsets = np.arange(lanes) * LANE_SPACING
+    offs = lane_offsets(lanes, metadata["course"])
+    offsets = offs[:, 1]
+    lane_states[:, 0] += offs[:, 0]
     lane_states[:, 1] += offsets
     mujoco.mj_forward(model, data)
     path = stage / POSE_FILE
@@ -184,10 +229,12 @@ def watch_stage(stage: Path, *, live: bool):
     next_poll = 0.0
     next_metric_poll = 0.0
     next_frame = 0.0
-    with viewer.launch_passive(model, data, key_callback=key_events.append) as window:
+    from .viewer_util import open_viewer
+
+    with open_viewer(model, data, key_callback=key_events.append) as window:
         with window.lock():
-            window.cam.lookat[:] = [0.8, float(offsets.mean()), 0.10]
-            window.cam.distance = max(2.6, lanes * 1.14)
+            window.cam.lookat[:] = [0.8 + float(offs[:, 0].mean()), float(offsets.mean()), 0.10]
+            window.cam.distance = max(2.6, min(lanes, 9) * 1.14, float(np.ptp(offs, axis=0).max()) * 1.1)
             window.cam.elevation = -38
             window.cam.azimuth = 125
         while window.is_running():
@@ -230,8 +277,9 @@ def watch_stage(stage: Path, *, live: bool):
                         follow = not follow
                     elif key == ord("O"):
                         selected, follow = None, False
-                        window.cam.lookat[:] = [0.8, float(offsets.mean()), 0.10]
-                        window.cam.distance = max(2.6, lanes * 1.14)
+                        window.cam.lookat[:] = [0.8 + float(offs[:, 0].mean()), float(offsets.mean()), 0.10]
+                        window.cam.distance = max(2.6, min(lanes, 9) * 1.14,
+                                                  float(np.ptp(offs, axis=0).max()) * 1.1)
                     elif key == ord("P"):
                         paused = not paused
                     elif key == ord("R") and not live:
@@ -243,12 +291,23 @@ def watch_stage(stage: Path, *, live: bool):
                         i = int(worker)
                         lane_states[i] = row["pose"]
                         lane_states[i, 1] += offsets[i]
+                        lane_states[i, 0] += offs[i, 0]
+                        if "rise_m" in row and stair_geoms:  # GPU runs: every lane its own riser
+                            for gid, k, z0, base_rise in stair_geoms.get(i, ()):
+                                model.geom_pos[gid, 2] = z0 + (row["rise_m"] - base_rise) * k - (
+                                    3.0 if row["rise_m"] < 0.005 else 0.0)  # flat level: flight under the floor
                     mujoco.mj_forward(model, data)
                     next_frame = now + 0.10
                 if follow and selected is not None:
                     window.cam.lookat[:] = lane_states[selected, :3]
             lines = []
-            for worker, row in latest.items():
+            if len(latest) > 9:
+                n_pass = sum(1 for r in latest.values() if r["success"])
+                n_fall = sum(1 for r in latest.values() if r["fallen"])
+                rises = [r.get("rise_m", 0.0) for r in latest.values()]
+                lines.append(f"{len(latest)} robot  basamak ort {100 * sum(rises) / max(len(rises), 1):.1f} cm"
+                             f"  max {100 * max(rises or [0]):.0f} cm  PASS {n_pass}  FALL {n_fall}")  # fmt: skip
+            for worker, row in list(latest.items())[:9]:
                 state = "PASS" if row["success"] else ("FALL" if row["fallen"] else "RUN")
                 marker = ">" if selected == int(worker) else " "
                 body_status = (
