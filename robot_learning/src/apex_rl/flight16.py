@@ -560,13 +560,32 @@ def link_slab_contacts(xml: str, terrain_names, foot: str = FOOT_CADTIP) -> str:
     return ET.tostring(root, encoding="unicode")
 
 
+# Hardware profiles. HW_LEGACY: the contract limits every recorded run used
+# (BLS3225 numbers derated to ~55 %, 6.2 kg). HW_2026_12 (owner, 2026-12-03):
+# coxa/tibia are DSSERVO BLS3235 (30 kg.cm, 0.13 s/60 deg at 7.4 V), femurs
+# DS3240 (45 kg.cm, 0.17 s/60 deg at 6.8 V), used up to 75 % of stall; the robot
+# weighs 4-5 kg; the coxa mounts have a little play (and the frame flexes).
+HW_LEGACY = "legacy"
+HW_2026_12 = "2026-12"
+HW_STALL_NM_AT_8V2 = {"coxa": 0.30 * 9.80665 * 8.2 / 7.4, "femur": 0.45 * 9.80665,
+                      "tibia": 0.30 * 9.80665 * 8.2 / 7.4}  # fmt: skip
+HW_STALL_USE = 0.75
+HW_RATE_DEG_S = {"coxa": 230.0, "femur": 170.0, "tibia": 230.0}  # about half the no-load speed
+HW_MASS_KG = 4.5
+HW_COXA_PLAY_DEG = (0.5, 2.0)  # half play per coxa, sampled per episode
+HW_OTHER_PLAY_DEG = (0.0, 0.4)
+
+
 class FlightEnv(LocomotionEnv):
     """Flight course physics; ``reset`` samples the robot and stair variation."""
 
     def __init__(self, course: str, *, randomize: bool = True,
                  randomization: FlightRandomization | None = None,
                  com_forward_m: float | None = None, supply_v: float | None = None,
-                 foot: str = FOOT_SWITCHCAP):  # fmt: skip
+                 foot: str = FOOT_SWITCHCAP, hardware: str = HW_LEGACY):  # fmt: skip
+        if hardware not in (HW_LEGACY, HW_2026_12):
+            raise ValueError(f"unknown hardware profile {hardware!r}")
+        self.hardware = hardware
         if foot not in (FOOT_CADTIP, FOOT_SWITCHCAP):
             raise ValueError(f"unknown foot model {foot!r}")
         self.foot = foot
@@ -592,6 +611,43 @@ class FlightEnv(LocomotionEnv):
             if foot == FOOT_SWITCHCAP else None
         )
         self.sample = {}
+        self.backlash_rad = np.zeros(18)
+        if hardware == HW_2026_12:
+            self._apply_hardware_2026_12()
+
+    def _apply_hardware_2026_12(self):
+        joints = ("coxa", "femur", "tibia") * 6
+        torque = np.array([HW_STALL_NM_AT_8V2[j] * HW_STALL_USE for j in joints])
+        self._leg_force_range = np.c_[-torque, torque]
+        self.model.actuator_forcerange[self._legs] = self._leg_force_range
+        self._max_target_rate = np.deg2rad([HW_RATE_DEG_S[j] for j in joints])
+        self._leg_target_rate = self._max_target_rate.copy()
+        total = float(self.model.body_subtreemass[0])
+        base = self._base_id
+        self._nominal_body_mass[base] = max(0.5, self._nominal_body_mass[base] - (total - HW_MASS_KG))
+        self.model.body_mass[base] = self._nominal_body_mass[base]
+        mujoco.mj_setConst(self.model, self.data)
+
+    def _apply_joint_targets(self, desired, *, observe_contacts=None):
+        if self.hardware != HW_2026_12:
+            return super()._apply_joint_targets(desired, observe_contacts=observe_contacts)
+        # servo output follows the (rate-limited) target; the link has play
+        # +-backlash around it: no torque inside the play (coxa mounts, 2026-12-03)
+        delta = self._max_target_rate * self.model.opt.timestep
+        servo = getattr(self, "_servo_out", None)
+        if servo is None or servo.shape != desired.shape:
+            servo = self.data.ctrl[self._legs].copy()
+        qadr = self.model.jnt_qposadr[self.model.actuator_trnid[self._legs, 0]]
+        for _ in range(self.control_steps):
+            servo = np.clip(desired, servo - delta, servo + delta)
+            q = self.data.qpos[qadr]
+            err = servo - q
+            b = self.backlash_rad
+            self.data.ctrl[self._legs] = q + np.sign(err) * np.maximum(np.abs(err) - b, 0.0)
+            mujoco.mj_step(self.model, self.data)
+            if observe_contacts is not None:
+                observe_contacts(self.data.contact)
+        self._servo_out = servo
 
     def _model_xml(self) -> str:
         # The real foot is the printed tibia tip under thin silicone, not the
@@ -785,5 +841,11 @@ class FlightEnv(LocomotionEnv):
                       start_yaw_deg=round(math.degrees(yaw), 2))  # fmt: skip
         mujoco.mj_forward(self.model, self.data)
         self._switch[:] = False
+        self._servo_out = None
+        if getattr(self, "hardware", HW_LEGACY) == HW_2026_12:
+            lo = np.deg2rad([HW_COXA_PLAY_DEG[0], HW_OTHER_PLAY_DEG[0], HW_OTHER_PLAY_DEG[0]] * 6)
+            hi = np.deg2rad([HW_COXA_PLAY_DEG[1], HW_OTHER_PLAY_DEG[1], HW_OTHER_PLAY_DEG[1]] * 6)
+            self.backlash_rad = rng.uniform(lo, hi) if self.domain_randomization else 0.5 * (lo + hi)
+            sample["coxa_play_deg"] = round(float(np.degrees(self.backlash_rad[0::3]).mean()), 2)
         self.sample = sample
         return self._observation(), info | {"sample": sample}

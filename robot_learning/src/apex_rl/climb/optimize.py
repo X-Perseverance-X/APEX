@@ -80,7 +80,7 @@ def _env(course, seed):
     key = course
     if key not in _ENVS:
         r = FlightRandomization(com_forward_m=(0.0, 0.02), supply_v=(6.5, 8.4))
-        _ENVS[key] = FlightEnv(course, randomize=True, randomization=r)
+        _ENVS[key] = FlightEnv(course, randomize=True, randomization=r, hardware="2026-12")
     env = _ENVS[key]
     env.reset(seed=int(seed))
     return env

@@ -277,7 +277,8 @@ class ClimbGait:
         bz_fit += max(0.0, float(np.max(need - (bz_fit + slope * hips))) * 0.7)
         blend = smooth(t / max(p.cycle_s, 1e-6))
         bz = (1 - blend) * self.body0[2] + blend * bz_fit
-        pitch = blend * p.pitch_gain * math.atan(slope)
+        stair = math.atan2(self.rise, self.tread)
+        pitch = blend * min(max(p.pitch_gain * math.atan(slope), -0.05), stair + 0.08)
         feet = np.zeros((6, 3))
         swinging = np.zeros(6, bool)
         prog = np.zeros(6)
