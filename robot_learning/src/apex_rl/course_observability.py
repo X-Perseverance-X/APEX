@@ -191,7 +191,9 @@ def watch_stage(stage: Path, *, live: bool):
     next_poll = 0.0
     next_metric_poll = 0.0
     next_frame = 0.0
-    with viewer.launch_passive(model, data, key_callback=key_events.append) as window:
+    from .viewer_util import open_viewer
+
+    with open_viewer(model, data, key_callback=key_events.append) as window:
         with window.lock():
             window.cam.lookat[:] = [0.8, float(offsets.mean()), 0.10]
             window.cam.distance = max(2.6, lanes * 1.14)

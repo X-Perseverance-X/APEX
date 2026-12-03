@@ -15,14 +15,13 @@ import sys
 import time
 from pathlib import Path
 
-import mujoco
-from mujoco import viewer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from apex_rl.flight16 import FlightEnv  # noqa: E402
 from apex_rl.flight_sequence import SequenceRunner, load_frames  # noqa: E402
+from apex_rl.viewer_util import HELP, CameraKeys, open_viewer  # noqa: E402
 
 
 def main():
@@ -37,10 +36,10 @@ def main():
     runner = SequenceRunner(env)
     state = {"label": None, "wall": time.perf_counter(), "sim": env.data.time}
 
-    with viewer.launch_passive(env.model, env.data) as window:
-        window.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-        window.cam.trackbodyid = env.model.body("base").id
-        window.cam.distance, window.cam.elevation, window.cam.azimuth = 1.6, -20.0, -60.0
+    keys = CameraKeys(env.model)
+    print(HELP, flush=True)
+    with open_viewer(env.model, env.data, key_callback=keys) as window:
+        keys.start(window)
 
         def tick(_runner, label):
             if not window.is_running():
@@ -48,6 +47,7 @@ def main():
             if label != state["label"]:
                 state["label"] = label
                 print(f"{env.data.time:7.1f} s  {label}", flush=True)
+            keys.apply(window)
             window.sync()
             ahead = (env.data.time - state["sim"]) / a.speed - (time.perf_counter() - state["wall"])
             if ahead > 0:
@@ -60,6 +60,7 @@ def main():
         except KeyboardInterrupt:
             return 0
         while window.is_running():
+            keys.apply(window)
             window.sync()
             time.sleep(0.05)
     return 0

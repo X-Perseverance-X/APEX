@@ -183,7 +183,7 @@ class FlightCourse(Course):
         rail_y = -wall_y
         place("course_wall", (x0, min(wall_y, wall_y + 0.1 * (1 if wall_y > 0 else -1)), 0.0),
               (x1, max(wall_y, wall_y + 0.1 * (1 if wall_y > 0 else -1)), f.total_rise + 1.0),
-              WALL, collide=False)  # fmt: skip
+              WALL)  # fmt: skip  (collides: legs that drift must meet the wall, 2026-12-03)
         k = 0
         for i, edge in enumerate(edges):
             z0 = f.rise_m * (i + 1)
@@ -193,7 +193,7 @@ class FlightCourse(Course):
                 ET.SubElement(
                     world, "geom", name=f"course_baluster_{k}", type="cylinder",
                     pos=fmt([x, rail_y * 0.97, z0 + 0.45]), size="0.008 0.45", rgba=RAIL,
-                    contype="0", conaffinity="0",
+                    friction=FRICTION,
                 )  # fmt: skip
         return ET.tostring(root, encoding="unicode")
 
@@ -523,6 +523,9 @@ def link_slab_contacts(xml: str, terrain_names, foot: str = FOOT_CADTIP) -> str:
     geoms = {g.get("name"): g for g in root.iter("geom")}
     for name in ("floor", *terrain_names):
         geoms[name].set("conaffinity", "3")
+    for name, g in geoms.items():  # side wall and banister: solid for links too (2026-12-03)
+        if name and (name.startswith("course_wall") or name.startswith("course_baluster")):
+            g.set("conaffinity", "3")
     for leg in LEG_ORDER:
         prefix = leg.lower()
         own = _POSITION_BIT[leg[1]]

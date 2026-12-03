@@ -16,12 +16,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-import mujoco  # noqa: E402
-from mujoco import viewer  # noqa: E402
 
 from apex_rl.climb.gait import GaitParams  # noqa: E402
 from apex_rl.climb.run import Climber  # noqa: E402
 from apex_rl.flight16 import FlightEnv, FlightRandomization  # noqa: E402
+from apex_rl.viewer_util import HELP, CameraKeys, open_viewer  # noqa: E402
 
 
 def main():
@@ -44,14 +43,15 @@ def main():
         print("robot:", env.sample, flush=True)
     climber = Climber(env, params, speed=a.limiter, accel=5 * a.limiter)
     state = {"wall": time.perf_counter(), "sim": env.data.time}
-    with viewer.launch_passive(env.model, env.data) as window:
-        window.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-        window.cam.trackbodyid = env.model.body("base").id
-        window.cam.distance, window.cam.elevation, window.cam.azimuth = 1.5, -18.0, -60.0
+    keys = CameraKeys(env.model)
+    print(HELP, flush=True)
+    with open_viewer(env.model, env.data, key_callback=keys) as window:
+        keys.start(window)
 
         def tick(_c, _t):
             if not window.is_running():
                 raise KeyboardInterrupt
+            keys.apply(window)
             window.sync()
             ahead = (env.data.time - state["sim"]) / a.speed - (time.perf_counter() - state["wall"])
             if ahead > 0:
