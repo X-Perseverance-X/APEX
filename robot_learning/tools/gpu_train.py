@@ -100,6 +100,8 @@ def main():
     p.add_argument("--lam", type=float, default=0.95)
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--entropy", type=float, default=0.005)
+    p.add_argument("--std-cap", type=float,
+                   help="optional maximum noise standard deviation in normalized action units")
     p.add_argument("--kl", type=float, default=0.01)
     p.add_argument("--limiter", type=float, default=180.0)
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -109,6 +111,8 @@ def main():
     p.add_argument("--max-level", type=int, choices=range(len(RISES)))
     p.add_argument("--gpu-yield-ms", type=float, default=0.0,
                    help="idle time after each rollout step and PPO minibatch on a shared desktop")
+    p.add_argument("--keep-awake", action="store_true",
+                   help="prevent Windows system sleep while this training process runs")
     a = p.parse_args()
     out = ROOT / "runs" / "gpu" / a.run
     launcher_logs = {"train.stdout.log", "train.stderr.log", "viewer.stdout.log", "viewer.stderr.log"}
@@ -118,6 +122,16 @@ def main():
         p.error("--watch must be between 0 and --nworld")
     if not math.isfinite(a.gpu_yield_ms) or a.gpu_yield_ms < 0:
         p.error("--gpu-yield-ms must be finite and nonnegative")
+    if a.std_cap is not None and (not math.isfinite(a.std_cap) or a.std_cap <= 0):
+        p.error("--std-cap must be finite and positive")
+    if a.keep_awake and sys.platform == "win32":
+        import ctypes
+
+        execution_state = ctypes.windll.kernel32.SetThreadExecutionState
+        execution_state.argtypes = [ctypes.c_uint32]
+        execution_state.restype = ctypes.c_uint32
+        if not execution_state(0x80000001):  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            print("Warning: Windows did not accept the keep-awake request", flush=True)
     (out / "live").mkdir(parents=True, exist_ok=True)
     print(f"device {a.device}, {a.nworld} robots, limiter {a.limiter} deg/s -> {out}", flush=True)
 
@@ -148,6 +162,9 @@ def main():
         net.load_state_dict(checkpoint["net"])
         if "optimizer" in checkpoint:
             opt.load_state_dict(checkpoint["optimizer"])
+    if a.std_cap is not None:
+        with torch.no_grad():
+            net.log_std.clamp_(max=math.log(a.std_cap))
     idle_seconds = a.gpu_yield_ms / 1000.0 if dev.type == "cuda" else 0.0
     live = out / "live"
     (live / "manifest.json").write_text(json.dumps({"course": "open22-up-5", "envs": a.watch,
@@ -156,6 +173,7 @@ def main():
     logf = (out / "log.jsonl").open("a", encoding="utf-8")
     ep_id = torch.zeros(a.watch, dtype=torch.long, device=dev)
     outcome_names = ("episodes", "success", "fall", "hit", "timeout", "flat_success", "stair_success")
+    height_outcomes = ("episodes", "success", "chassis_hit", "head_clearance", "fall", "timeout")
     rises = torch.tensor(RISES, device=dev)
     best = -1e9
     T, N = a.steps, a.nworld
@@ -169,12 +187,11 @@ def main():
         buf_d = torch.zeros(T, N, device=dev)
         buf_v = torch.zeros(T, N, device=dev)
         outcomes = torch.zeros(len(outcome_names), dtype=torch.long, device=dev)
+        height_counts = torch.zeros(len(height_outcomes), len(RISES), dtype=torch.long, device=dev)
         climb_time = torch.zeros((), device=dev)
         rollout_started = time.perf_counter()
         with torch.no_grad():
             for t in range(T):
-                net.actor_norm.update(obs)
-                net.critic_norm.update(cobs)
                 d = net.dist(obs)
                 act = d.sample()
                 buf_o[t], buf_c[t], buf_a[t] = obs, cobs, act
@@ -189,6 +206,12 @@ def main():
                     info["timeout"].sum(), (success & flat).sum(), (success & ~flat).sum(),
                 ])
                 climb_time += (info["time"] * info["success"]).sum()
+                ended_height = (info["rise"] * 100).round().long()
+                histogram_values = torch.stack([
+                    done, success, info["chassis_hit"] & done, info["head_clearance"] & done,
+                    info["fall"] & done, info["timeout"],
+                ]).long()
+                height_counts.scatter_add_(1, ended_height.expand_as(histogram_values), histogram_values)
                 ep_id += done[: a.watch]
                 if t % 5 == 0 and a.watch:
                     w = {}
@@ -242,10 +265,16 @@ def main():
                 nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 opt.step()
                 with torch.no_grad():
+                    if a.std_cap is not None:
+                        net.log_std.clamp_(max=math.log(a.std_cap))
                     kl = (flp[ix] - lp).mean().item()
                     kl_mean = 0.9 * kl_mean + 0.1 * kl
                 if idle_seconds:
                     time.sleep(idle_seconds)
+        # Keep observation statistics identical in the rollout and update so
+        # PPO's old and new log probabilities use the same observations.
+        net.actor_norm.update(fo)
+        net.critic_norm.update(fc)
         for g in opt.param_groups:  # adaptive learning rate on KL
             if kl_mean > 2 * a.kl:
                 g["lr"] = max(1e-5, g["lr"] / 1.5)
@@ -253,10 +282,15 @@ def main():
                 g["lr"] = min(1e-3, g["lr"] * 1.5)
         lv = env.level.float()
         stats = dict(zip(outcome_names, outcomes.cpu().tolist()))
+        per_height = {
+            cm: dict(zip(height_outcomes, counts))
+            for cm, counts in enumerate(height_counts.T.cpu().tolist()) if counts[0]
+        }
         elapsed = time.time() - t0
         row = {"iter": it, "reward": round(float(buf_r.mean()), 3), "episodes": stats["episodes"],
                "success": stats["success"], "fall": stats["fall"], "hit": stats["hit"], "timeout": stats["timeout"],
                "flat_success": stats["flat_success"], "stair_success": stats["stair_success"],
+               "by_rise_cm": per_height,
                "climb_s": round(float(climb_time) / max(stats["success"], 1), 1),
                "rise_cm_mean": round(100 * float(rises[env.level].mean()), 1),
                "rise_cm_max": round(100 * float(rises[env.level].max()), 1),

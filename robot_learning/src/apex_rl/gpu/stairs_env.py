@@ -516,6 +516,7 @@ class GpuStairs:
         done = success | fail | timeout
         progress = ((self.best_x - self.qpos0[0]) / (goal_x - self.qpos0[0])).clamp(0, 1)
         info = {"success": success, "fall": fall, "hit": hit | (gap < 0.01), "timeout": timeout,
+                "chassis_hit": hit, "head_clearance": gap < 0.01,
                 "progress": progress, "vx": vx, "rise": self.rise.clone(), "time": self.t.clone()}  # fmt: skip
         return r, done, info
 
