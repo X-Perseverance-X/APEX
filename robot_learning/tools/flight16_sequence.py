@@ -21,7 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flight16_plan import robot_model  # noqa: E402
 
-from apex_rl.flight16 import FLIGHT16, STAND_FRONT_X, FlightEnv  # noqa: E402
+from apex_rl.flight16 import FLIGHT16, FLIGHT16_BACK, FLIGHT16_DOWN, FLIGHT16_UP, STAND_FRONT_X, FlightEnv  # noqa: E402
 from apex_rl.ascent_planner import check_swing  # noqa: E402
 from apex_rl.flight_planner import MIRROR, POSE_GRID, FlightPlanner, Stairs  # noqa: E402
 from apex_rl.flight_sequence import (  # noqa: E402
@@ -29,7 +29,7 @@ from apex_rl.flight_sequence import (  # noqa: E402
 )
 
 RUNS = Path(__file__).resolve().parents[1] / "runs" / "flight16"
-COURSE = {"up": "flight16-up-8", "down": "flight16-down-8", "back": "flight16-back-8"}
+COURSE = {"up": FLIGHT16_UP, "down": FLIGHT16_DOWN, "back": FLIGHT16_BACK}
 PLAN = {"up": "plan-up.json", "down": "plan-down.json", "back": "plan-up.json"}
 GOAL = {"up": FLIGHT16.risers, "down": 0, "back": 0}
 # A re-chosen pose must keep more margin than the plan's minimum (2 cm, 1.15).

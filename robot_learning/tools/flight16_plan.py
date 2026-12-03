@@ -65,10 +65,11 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--no-two-pose", action="store_true",
                    help="every leg move with one body pose (no hover while the body shifts)")
-    p.add_argument("--gait", choices=("spread", "gather"), default="spread",
+    p.add_argument("--gait", choices=("spread", "gather", "mixed"), default="spread",
                    help="spread: the pairs stand on consecutive treads (front one tread "
                         "above the middle, rear one below); gather: all six soles meet "
-                        "on each tread (the 2026-11-29 plan)")
+                        "on each tread (the 2026-11-29 plan); mixed: front and middle "
+                        "pairs share a tread, the rear pair one below (20 cm flight)")
     p.add_argument("--gather-cost", type=float, default=3.0,
                    help="spread gait: search cost of a state with all soles on one tread")
     p.add_argument("--swing-knee-min-deg", type=float, default=None,
@@ -108,7 +109,7 @@ def main():
     planner = FlightPlanner(stairs, robot, log=lambda m: print(m, flush=True),
                             com_inset=a.com_inset, torque_use=a.torque_use,
                             two_pose=not a.no_two_pose,
-                            gather_cost=a.gather_cost if a.gait == "spread" else 0.0)  # fmt: skip
+                            gather_cost=a.gather_cost if a.gait != "gather" else 0.0)  # fmt: skip
     start = tuple(tuple(int(v) for v in part.split(",")) for part in a.start.split(";"))
     t0 = time.time()
     n = a.goal_level
@@ -118,12 +119,14 @@ def main():
     current = start
     spread = [(2, 2, 2), (1, 1, 1), (3, 3, 3), (2, 2, 1), (2, 1, 1), (3, 2, 2), (1, 2, 2),
               (2, 3, 3), (3, 3, 2), (1, 1, 2)]  # fmt: skip
-    segments = n + 1 if a.gait == "gather" else n + 2
+    segments = n + 1 if a.gait in ("gather", "mixed") else n + 2
     for k in range(1, segments + 1):
         if k == segments:
             goals = [last]
         elif a.gait == "gather":
             goals = [tuple((k, t) for t in tpl) for tpl in templates]
+        elif a.gait == "mixed":
+            goals = [((k, fa), (k, fb), (k - 1, fc)) for fa, fb, fc in templates]
         else:
             # front pair on level k, middle one level lower, rear two lower
             goals = [((k, fa), (k - 1, fb), (k - 2, fc)) for fa, fb, fc in spread]
@@ -144,6 +147,9 @@ def main():
     if result is not None:
         result = {"states": chain_states, "moves": chain_moves}
     took = time.time() - t0
+    if result is None:
+        print(f"no plan found ({took:.0f}s)", flush=True)
+        return 2
     steps = planner.detailed(result)
     if a.direction == "down":
         # x stored as -x_up; the sequence builder adds the course mirror point.

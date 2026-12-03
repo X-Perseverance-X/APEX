@@ -22,6 +22,8 @@ this module only registers new course names.
 
 from __future__ import annotations
 
+import os
+
 import dataclasses
 import math
 import xml.etree.ElementTree as ET
@@ -196,7 +198,15 @@ class FlightCourse(Course):
         return ET.tostring(root, encoding="unicode")
 
 
-FLIGHT16 = StraightFlight()
+# APEX_FLIGHT=20 selects the owner's home flight (2026-12-03): 20 cm risers,
+# 27 cm treads (the measured first tread is 30 cm; 27 is the tighter case),
+# 2 cm nosing, the five straight steps below the winders. Course names then
+# start with "flight20". Unset: the 16 cm test flight, unchanged.
+FLIGHT_TAG = "flight20" if os.environ.get("APEX_FLIGHT", "16").strip() == "20" else "flight16"
+FLIGHT16 = (
+    StraightFlight(rise_m=0.20, tread_m=0.27, risers=5, width_m=0.90, nosing_m=0.02)
+    if FLIGHT_TAG == "flight20" else StraightFlight()
+)
 
 
 def _stand_front_x() -> float:
@@ -234,21 +244,22 @@ DOWN_EDGE_X = STAND_FRONT_X + planned_sole_x(FLIGHT16.risers, 0.1) - (FLIGHT16.r
 BACK_EDGE_X = -(planned_sole_x(FLIGHT16.risers, 0.1) + STAND_FRONT_X)
 _FLAGS = {"link_contacts": True}
 for _n in range(1, FLIGHT16.risers + 1):
-    COURSES[f"flight16-up-{_n}"] = FlightCourse(
+    COURSES[f"{FLIGHT_TAG}-up-{_n}"] = FlightCourse(
         FLIGHT16.rise_m, FLIGHT16.risers, edge_x=UP_EDGE_X, tread_m=FLIGHT16.tread_m,
         flight=FLIGHT16, goal_levels=_n, **_FLAGS,
     )  # fmt: skip
-    COURSES[f"flight16-down-{_n}"] = FlightCourse(
+    COURSES[f"{FLIGHT_TAG}-down-{_n}"] = FlightCourse(
         FLIGHT16.rise_m, FLIGHT16.risers, edge_x=DOWN_EDGE_X, tread_m=FLIGHT16.tread_m,
         descending=True, flight=FLIGHT16, goal_levels=_n, **_FLAGS,
     )  # fmt: skip
 # Backwards descent: the ascent course, robot on the landing facing away from the stairs.
-COURSES["flight16-back-8"] = FlightCourse(
+COURSES[f"{FLIGHT_TAG}-back-{FLIGHT16.risers}"] = FlightCourse(
     FLIGHT16.rise_m, FLIGHT16.risers, edge_x=BACK_EDGE_X, tread_m=FLIGHT16.tread_m,
     flight=FLIGHT16, goal_levels=FLIGHT16.risers, start_level=FLIGHT16.risers, **_FLAGS,
 )  # fmt: skip
-FLIGHT16_UP = f"flight16-up-{FLIGHT16.risers}"
-FLIGHT16_DOWN = f"flight16-down-{FLIGHT16.risers}"
+FLIGHT16_UP = f"{FLIGHT_TAG}-up-{FLIGHT16.risers}"
+FLIGHT16_DOWN = f"{FLIGHT_TAG}-down-{FLIGHT16.risers}"
+FLIGHT16_BACK = f"{FLIGHT_TAG}-back-{FLIGHT16.risers}"
 
 
 # --------------------------------------------------------------------------

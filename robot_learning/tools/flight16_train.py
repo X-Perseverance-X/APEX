@@ -60,7 +60,7 @@ sys.path.insert(0, str(TOOLS))
 
 RUNS = TOOLS.parents[0] / "runs" / "flight16"
 LIVE = RUNS / "live"
-COURSE_UP, COURSE_BACK = "flight16-up-8", "flight16-back-8"
+from apex_rl.flight16 import FLIGHT16_BACK as COURSE_BACK, FLIGHT16_UP as COURSE_UP  # noqa: E402
 GRID = list(
     itertools.product(
         np.arange(-0.12, 0.1201, 0.02),
