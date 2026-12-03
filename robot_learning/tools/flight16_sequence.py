@@ -35,6 +35,7 @@ GOAL = {"up": FLIGHT16.risers, "down": 0, "back": 0}
 # A re-chosen pose must keep more margin than the plan's minimum (2 cm, 1.15).
 REFINE_COM_INSET = 0.035
 REFINE_TORQUE_USE = 1.0
+REFOOT_MIN_M = 0.04  # re-foot a sole only if it is this far from its target
 
 
 class Frame:
@@ -76,6 +77,13 @@ class Frame:
     def pitch(self, pitch):
         return -pitch if self.mirrored else pitch
 
+    def swing_ok(self, leg, path, body, pitch, others):
+        if self.mirrored:
+            return False  # forward descent keeps shift-then-step
+        res = check_swing(self.geom, leg, self.pts(path), self.pts(body), pitch,
+                          self.pts(others), self.planner.steps)  # fmt: skip
+        return res.feasible
+
     def ok(self, feet, stance, body, pitch, **margins):
         b, p = self.pts(body), self.pitch(pitch)
         return self.planner.chassis_clear(b, p) and self.planner.stance_ok(
@@ -97,6 +105,11 @@ def make_checker_and_refoot(env, direction, com):
     def checker(feet, stance, body, pitch):
         return frame.ok(feet, stance, body, pitch)
 
+    def swing(leg, path, body, pitch, others):
+        return frame.swing_ok(leg, path, body, pitch, others)
+
+    checker.swing = swing
+
     def refoot(builder, target, where):
         body, pitch, feet = builder.state
         if target is None:
@@ -109,7 +122,10 @@ def make_checker_and_refoot(env, direction, com):
         else:
             final_body = None
         target = np.asarray(target, float)
-        todo = [leg for leg in range(6) if np.linalg.norm(target[leg] - feet[leg]) > 0.004]
+        # Re-foot only soles that are far from where the plan wants them: a few
+        # centimetres are taken up by the leg's own first plan move (it lifts
+        # from where it stands), so the start is not six extra steps (2026-12-03).
+        todo = [leg for leg in range(6) if np.linalg.norm(target[leg] - feet[leg]) > REFOOT_MIN_M]
         tries = 0
         while todo:
             tries += 1

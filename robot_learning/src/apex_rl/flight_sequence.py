@@ -119,6 +119,8 @@ class SequenceBuilder:
         self.offset = np.array([offset, 0.0, course.start_height if frame == "back" else 0.0])
         self.steps = [self._to_course(st) for st in plan["steps"]]
         self.checker = checker  # optional callable(feet, stance, body, pitch) -> bool
+        # optional callable(leg, path, body, pitch, others) -> bool (swing reach/clearance)
+        self.swing_checker = getattr(checker, "swing", None)
         self.refine = refine  # optional callable(builder, step) -> step with a nearer pose
         self.refined = 0
         self.frames = []  # (t, q, pitch, label)
@@ -384,10 +386,78 @@ class SequenceBuilder:
         if st["type"] == "two":
             split = int(st["split"])
             self.swing(leg, path[: split + 1], f"{name} kaldır", land=False)
-            self.body_to(st["body2"], st["pitch2"], f"{name} gövde-2")
-            self.swing(leg, path[split:], f"{name} bas", from_ground=False)
+            if not self.swing_with_body(leg, path[split:], st["body2"], st["pitch2"], f"{name} bas"):
+                self.body_to(st["body2"], st["pitch2"], f"{name} gövde-2")
+                self.swing(leg, path[split:], f"{name} bas", from_ground=False)
         else:
             self.swing(leg, path, f"{name} adım")
+
+    def swing_with_body(self, leg, path, body2, pitch2, label):
+        """Second half of a two-pose move without the mid-air pause.
+
+        The body glides to its second pose while the lifted sole keeps
+        travelling to the point above its landing; the sole then sets down
+        with the body already there. Every sample is checked (stance, chassis,
+        swing reach and link/riser clearance); if any fails, returns False and
+        the caller falls back to shift-then-step (2026-12-03: the held foot
+        looked like it pressed on air).
+        """
+        if self.checker is None or self.swing_checker is None:
+            return False
+        body0, pitch0, feet = self.state
+        body2 = np.asarray(body2, float)
+        path = np.asarray(path, float).copy()
+        n = len(path)
+        # index where the straight descent onto the tread starts
+        down = n - 1 - (CORNERS[-1] - CORNERS[-2]) if n > CORNERS[-1] - CORNERS[-2] + 1 else n - 1
+        down = max(down, 1)
+        travel = path[: down + 1]
+        lengths = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(travel, axis=0), axis=1))]
+        if lengths[-1] < 1e-6:
+            return False
+        stance = np.ones(6, bool)
+        stance[leg] = False
+        others = feet[[k for k in (leg - 1, leg + 1) if 0 <= k < 6 and k // 3 == leg // 3]]
+
+        def at(s):
+            i = min(int(np.searchsorted(lengths, s, side="right")) - 1, len(travel) - 2)
+            w = (s - lengths[i]) / max(lengths[i + 1] - lengths[i], 1e-9)
+            u = s / lengths[-1]
+            return (travel[i] + w * (travel[i + 1] - travel[i]),
+                    body0 + u * (body2 - body0), pitch0 + u * (pitch2 - pitch0))  # fmt: skip
+
+        prev = travel[0]
+        for s in np.linspace(0.0, lengths[-1], 25)[1:]:
+            foot, b, p = at(s)
+            f = feet.copy()
+            f[leg] = foot
+            if not self.checker(f, stance, b, p):
+                return False
+            if not self.swing_checker(leg, np.array([prev, foot]), b, p, others):
+                return False
+            prev = foot
+        if not self.swing_checker(leg, path[down:], body2, pitch2, others):
+            return False
+        # emit: travel with the body moving (corner to corner), then the descent
+        stops = sorted({0, down, *[c for c in CORNERS if c < down]})
+        for a, b_ in zip(stops, stops[1:]):
+            s0, s1 = lengths[a], lengths[b_]
+            if s1 - s0 < 1e-6:
+                continue
+
+            def pose_at(u, s0=s0, s1=s1):
+                foot, b, p = at(s0 + u * (s1 - s0))
+                f = feet.copy()
+                f[leg] = foot
+                return b, p, f
+
+            self._emit(pose_at, label, min_s=0.2)
+        f = feet.copy()
+        f[leg] = travel[-1]
+        self.state = (body2, float(pitch2), f)
+        self.swing(leg, path[down:], label, from_ground=False)
+        self.blended = getattr(self, "blended", 0) + 1
+        return True
 
 
     def plan_step_reverse(self, k, st):

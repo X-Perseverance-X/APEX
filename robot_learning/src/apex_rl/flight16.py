@@ -319,6 +319,8 @@ SWITCH_ON_N = 1.8                  # axial force that closes the switch (springs
 SWITCH_OFF_N = 1.0                 # opens again below this (spring preload ~0.6 N)
 CAP_FOOTPRINT_M = CAP_R_M + FOOT_Y_OFF_M + 0.004  # horizontal clearance around a cap
 TIBIA_LINK_M = 0.16841             # contract tibia length (mass capsule, firmware IK)
+FOOT_PART_COLORS = {"housing": "0.60 0.62 0.64 1", "cover": "0.60 0.62 0.64 1",
+                    "piston": "0.86 0.24 0.10 1", "cap": "0.94 0.94 0.92 1"}  # as printed
 
 
 def switch_foot_contacts(xml: str) -> str:
@@ -336,13 +338,28 @@ def switch_foot_contacts(xml: str) -> str:
             geom.set("size", f"{CAP_R_M:.6g}")
             geom.set("fromto", f"{-CAP_HALF_M:.6g} {cy:.6g} 0 {CAP_HALF_M:.6g} {cy:.6g} 0")
             geom.set("mass", f"{CAP_MASS_KG:.6g}")
-            geom.set("rgba", "0.95 0.95 0.93 1")
+            geom.set("rgba", "0 0 0 0")  # drawn by the cap mesh below
             geom.attrib.pop("pos", None)
         elif name.endswith("_tibia_link"):
             geom.set("fromto", f"0 0 0 {TIBIA_LINK_M:.9g} 0 0")
     for site in root.iter("site"):
         if site.get("name", "").endswith("_foot_site"):
             site.set("size", "0.024")
+    # The printed parts as visuals (assets/switch_foot, mm, the sensor's own
+    # frame: origin at the tip hole, x toward the ground, y across the plates).
+    assets = root.find("asset")
+    for part in FOOT_PART_COLORS:
+        ET.SubElement(assets, "mesh", name=f"switchfoot_{part}", file=f"switch_foot/{part}.stl",
+                      scale="0.001 0.001 0.001")  # fmt: skip
+    for body in root.iter("body"):
+        name = body.get("name", "")
+        if not name.endswith("_tibia"):
+            continue
+        cy = FOOT_Y_OFF_M if name.startswith("l") else -FOOT_Y_OFF_M
+        for part, rgba in FOOT_PART_COLORS.items():
+            ET.SubElement(body, "geom", name=f"{name}_switchfoot_{part}", type="mesh",
+                          mesh=f"switchfoot_{part}", pos=f"{HOLE_X_M:.6g} {cy:.6g} 0", rgba=rgba,
+                          mass="0", contype="0", conaffinity="0", group="2")  # fmt: skip
     return ET.tostring(root, encoding="unicode")
 
 
@@ -501,7 +518,7 @@ def link_slab_contacts(xml: str, terrain_names, foot: str = FOOT_CADTIP) -> str:
             hx = 0.5 * (HOUSING_X_M[1] - HOUSING_X_M[0])
             common = dict(contype=str(2 | own), conaffinity=str(other), priority="1",
                           friction=LINK_FRICTION, condim="3", solref="0.009 1", margin="0.001",
-                          group="1", rgba="0.93 0.42 0.10 1")  # fmt: skip
+                          group="3", rgba="0 0 0 0")  # fmt: skip
             ET.SubElement(bodies[f"{prefix}_tibia"], "geom", name=f"{prefix}_tibia_housing", type="box",
                           pos=fmt([HOUSING_X_M[0] + hx, cy, 0.0]),
                           size=fmt([hx, HOUSING_HALF_M[0], HOUSING_HALF_M[1]]),
