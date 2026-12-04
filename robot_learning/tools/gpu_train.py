@@ -113,6 +113,8 @@ def main():
                    help="idle time after each rollout step and PPO minibatch on a shared desktop")
     p.add_argument("--keep-awake", action="store_true",
                    help="prevent Windows system sleep while this training process runs")
+    p.add_argument("--smooth-stairs", action="store_true",
+                   help="add chassis clearance and motion smoothness shaping")
     a = p.parse_args()
     out = ROOT / "runs" / "gpu" / a.run
     launcher_logs = {"train.stdout.log", "train.stderr.log", "viewer.stdout.log", "viewer.stderr.log"}
@@ -146,6 +148,8 @@ def main():
     settings["nworld"] = a.nworld
     if a.max_level is not None:
         settings["max_level"] = a.max_level
+    if a.smooth_stairs:
+        settings["smooth_stairs"] = True
     cfg = EnvConfig(**settings)
     env = GpuStairs(cfg, device=a.device)
     first_iteration = 0

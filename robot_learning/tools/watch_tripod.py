@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+import json
 from pathlib import Path
 import sys
 import time
@@ -39,7 +40,7 @@ def advance(env, gait, tables, mode, clock):
     env._apply_joint_targets(np.clip(target, env.joint_low, env.joint_high))
 
 
-def position_window():
+def position_window(title):
     if sys.platform != "win32":
         return
     import ctypes
@@ -66,7 +67,7 @@ def position_window():
                 width = max(490, (work.right - work.left) * 4 // 7)
                 height = max(360, (work.bottom - work.top) * 5 // 6)
                 user32.SetWindowPos(hwnd, 0, work.right - width, work.top, width, height, 0x0040)
-            user32.SetWindowTextW(hwnd, "MuJoCo | META-1 Tripod")
+            user32.SetWindowTextW(hwnd, title)
             return False
 
         for _ in range(40):
@@ -80,9 +81,18 @@ def position_window():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Verify both gaits headlessly")
+    parser.add_argument("--trajectory", type=Path, help="Replay a recorded GPU stair episode")
     args = parser.parse_args()
+    poses = metadata = None
+    if args.trajectory:
+        with np.load(args.trajectory, allow_pickle=False) as data:
+            poses = data["pose"]
+            metadata = json.loads(str(data["metadata"]))
     env = FlightEnv("open22-up-5", randomize=False, hardware="2026-12")
     try:
+        if poses is not None:
+            replay(env, poses, metadata)
+            return
         gait = reset(env)
         tables = tripod_ref.build(env)
         if args.check:
@@ -101,7 +111,7 @@ def main():
         keys = deque()
         mode, paused, following = 1, False, True
         clock = 0.0
-        position_window()
+        position_window("MuJoCo | META-1 Tripod")
         with viewer.launch_passive(env.model, env.data, show_left_ui=False, show_right_ui=False,
                                    key_callback=keys.append) as window:
             with window.lock():
@@ -147,6 +157,56 @@ def main():
                 time.sleep(1 / 60)
     finally:
         env.close()
+
+
+def replay(env, poses, metadata):
+    env.reset(seed=42)
+    if poses.ndim != 2 or poses.shape[1] != env.model.nq or len(poses) < 2:
+        raise ValueError("recording does not match the META-1 model")
+    rise_cm = metadata["rise_cm"]
+    delta = rise_cm / 100.0 - env.course.flight.rise_m
+    for i in range(1, env.course.flight.risers + 1):
+        for name in (f"course_step_{i}", f"course_nosing_{i}"):
+            env.model.geom_pos[env.model.geom(name).id, 2] += i * delta
+    keys = deque()
+    position_window(f"MuJoCo | META-1 {rise_cm} cm PPO")
+    with viewer.launch_passive(env.model, env.data, show_left_ui=False, show_right_ui=False,
+                               key_callback=keys.append) as window:
+        with window.lock():
+            window.cam.distance = 1.6
+            window.cam.azimuth = 125
+            window.cam.elevation = -23
+        status = "Tamamlandi" if metadata["success"] else "Deneme tamamlanamadi"
+        window.set_texts((None, mujoco.mjtGridPos.mjGRID_TOPLEFT, f"{rise_cm} cm | {status}",
+                          f"PPO iterasyon {metadata['checkpoint_iteration']} | P Duraklat | R Tekrar | F Kamera"))
+        elapsed, paused, follow = 0.0, False, True
+        prev = time.perf_counter()
+        dt = metadata["dt"]
+        duration = (len(poses) - 1) * dt
+        while window.is_running():
+            now = time.perf_counter()
+            while keys:
+                key = keys.popleft()
+                if key == ord("P"):
+                    paused = not paused
+                elif key == ord("R"):
+                    elapsed = 0.0
+                elif key == ord("F"):
+                    follow = not follow
+            if not paused:
+                elapsed = (elapsed + now - prev) % (duration + 1.5)
+            prev = now
+            frame = min(elapsed, duration) / dt
+            i = min(int(frame), len(poses) - 2)
+            alpha = frame - i
+            with window.lock():
+                env.data.qpos[:] = (1.0 - alpha) * poses[i] + alpha * poses[i + 1]
+                mujoco.mj_normalizeQuat(env.model, env.data.qpos)
+                mujoco.mj_kinematics(env.model, env.data)
+                if follow:
+                    window.cam.lookat[:] = env.data.qpos[:3]
+            window.sync()
+            time.sleep(1 / 60)
 
 
 if __name__ == "__main__":

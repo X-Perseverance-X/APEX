@@ -83,6 +83,7 @@ class EnvConfig:
     coxa_play_deg: tuple = (0.5, 2.0)
     other_play_deg: tuple = (0.0, 0.4)
     obs_noise: float = 1.0
+    smooth_stairs: bool = False
     seed: int = 0
 
 
@@ -227,6 +228,15 @@ class GpuStairs:
         self.obs_hist = None
         self.n_actor = None
         self.max_steps = int(cfg.episode_s / cfg.control_dt)
+        self.head_points = torch.tensor(HEAD_POINTS, device=self.device)
+        if cfg.smooth_stairs:
+            shell = m.geom("body_shell").id
+            centre, half = m.geom_pos[shell], m.geom_size[shell]
+            self.chassis_points = torch.tensor(
+                [(centre[0] + x * half[0], centre[1] + y * half[1], centre[2] - half[2])
+                 for x in (0.25, 1.0) for y in (-1.0, 1.0)],
+                dtype=torch.float32, device=self.device,
+            )
         self.reset_all()
 
     # ---------------------------------------------------------- sampling
@@ -464,17 +474,16 @@ class GpuStairs:
         shins.index_add_(0, w[shin], torch.ones_like(w[shin], dtype=torch.float32))
         return hit, shins
 
-    def _head_gap(self):
-        """Clearance of the camera/ToF/head points above the stair under them."""
+    def _terrain_gap(self, points, lookahead):
+        """Minimum vertical separation of body-frame points from the treads."""
         qw, qx, qy, qz = self.qpos[:, 3], self.qpos[:, 4], self.qpos[:, 5], self.qpos[:, 6]
         R = torch.stack([
             torch.stack([1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy)], -1),
             torch.stack([2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)], -1),
             torch.stack([2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)], -1),
         ], dim=1)  # fmt: skip
-        pts = torch.tensor(HEAD_POINTS, device=self.device)
-        world = self.qpos[:, None, :3] + torch.einsum("nij,pj->npi", R, pts)
-        level = (world[..., 0:1] + 0.03 >= self.edges).sum(-1).float()  # tread index in front of the point
+        world = self.qpos[:, None, :3] + torch.einsum("nij,pj->npi", R, points)
+        level = (world[..., 0:1] + lookahead >= self.edges).sum(-1).float()
         top = level * self.rise.unsqueeze(1)
         return (world[..., 2] - top).min(dim=1).values
 
@@ -485,7 +494,7 @@ class GpuStairs:
         grav = self._gravity()
         tilt = torch.acos((-grav[:, 2]).clamp(-1, 1))
         hit, shins = self._contacts()
-        gap = self._head_gap()
+        gap = self._terrain_gap(self.head_points, 0.03)
         touch = self.switch
         # feet air time: reward decisive, long steps at touchdown
         landed = touch & (self.air > 0)
@@ -503,6 +512,12 @@ class GpuStairs:
             - 1.0 * self.belly.float()
             - 0.1 * shins.clamp(max=5)
         )  # fmt: skip
+        if c.smooth_stairs:
+            command_change = (action - self.last_action).square().sum(1)
+            body_rate = self.qvel[:, 3:5].square().sum(1)
+            chassis_gap = self._terrain_gap(self.chassis_points, 0.025)
+            clearance_risk = ((0.025 - chassis_gap) / 0.05).clamp(0.0, 1.0)
+            r -= 0.007 * command_change + 0.008 * body_rate + 0.7 * clearance_risk.square()
         self.best_x = torch.maximum(self.best_x, x)
         self.z_prev = zb.clone()
         fall = (tilt > math.radians(50)) | (zb < 0.04) | ~torch.isfinite(self.qpos).all(1)
